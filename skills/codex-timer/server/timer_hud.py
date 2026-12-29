@@ -266,6 +266,9 @@ class CodexTimerHUD:
         self.last_structure_sig: tuple | None = None
         self.expanded_prompts: set[str] = set()
         self.job_widgets: dict[str, dict] = {}
+        self._last_jobs_stat: tuple[int, int] | None = None
+        self._cached_active: list[dict] = []
+        self._cached_alerts: list[dict] = []
         self._drag_dx = 0
         self._drag_dy = 0
 
@@ -375,6 +378,7 @@ class CodexTimerHUD:
             fn(*args)
         except Exception:
             pass
+        self._last_jobs_stat = None
         self.last_structure_sig = None
         self._refresh()
 
@@ -644,15 +648,27 @@ class CodexTimerHUD:
 
     def _refresh(self) -> None:
         now = time.time()
-        store = core.load_store(self.timer_dir)
-        all_jobs = store.get("jobs") or []
+        jobs_path = self.timer_dir / "jobs.json"
+        try:
+            st = jobs_path.stat()
+            cur_stat: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            cur_stat = None
 
-        alerts = [j for j in all_jobs if j.get("attention_required")]
-        alerts.sort(key=lambda j: float(j.get("updated_at_epoch") or 0), reverse=True)
-        alert_ids = {j["id"] for j in alerts}
-
-        active = [j for j in all_jobs if j.get("status") in ("scheduled", "paused") and j["id"] not in alert_ids]
-        active.sort(key=lambda j: (j.get("status") != "scheduled", float(j.get("next_fire_epoch") or 0)))
+        if cur_stat != self._last_jobs_stat or self.last_structure_sig is None:
+            store = core.load_store(self.timer_dir)
+            all_jobs = store.get("jobs") or []
+            alerts = [j for j in all_jobs if j.get("attention_required")]
+            alerts.sort(key=lambda j: float(j.get("updated_at_epoch") or 0), reverse=True)
+            alert_ids = {j["id"] for j in alerts}
+            active = [j for j in all_jobs if j.get("status") in ("scheduled", "paused") and j["id"] not in alert_ids]
+            active.sort(key=lambda j: (j.get("status") != "scheduled", float(j.get("next_fire_epoch") or 0)))
+            self._cached_alerts = alerts
+            self._cached_active = active
+            self._last_jobs_stat = cur_stat
+        else:
+            alerts = self._cached_alerts
+            active = self._cached_active
 
         if not active and not alerts:
             if self.visible:

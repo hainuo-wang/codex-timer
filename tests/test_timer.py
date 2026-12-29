@@ -618,6 +618,36 @@ class CodexTimerTests(unittest.TestCase):
         self.assertEqual(len(by_proj["projA"]), 2)
         self.assertEqual(len(by_proj["projB"]), 1)
 
+    def test_locked_store_skips_write_when_unchanged_and_events_log_caps(self):
+        with core.locked_store(self.timer_dir) as store:
+            store["jobs"].append({"id": "tmr_noop", "status": "scheduled"})
+        jobs_path = self.timer_dir / "jobs.json"
+        mtime_before = jobs_path.stat().st_mtime_ns
+        time.sleep(0.05)
+        # Re-entering locked_store without mutating must NOT rewrite jobs.json
+        with core.locked_store(self.timer_dir) as store:
+            _ = len(store["jobs"])
+        self.assertEqual(jobs_path.stat().st_mtime_ns, mtime_before)
+
+        # Oversized events.jsonl gets trimmed cleanly by hook_handler.py
+        events_path = self.timer_dir / "events.jsonl"
+        events_path.write_bytes((b'{"ts":1,"hook_event_name":"Stop","session_id":"old"}\n') * 12000)
+        self.assertGreater(events_path.stat().st_size, 512 * 1024)
+        env = os.environ.copy()
+        env["CODEX_HOME"] = str(self.codex_home)
+        env["CODEX_TIMER_DIR"] = str(self.timer_dir)
+        p = subprocess.run(
+            [sys.executable, "-B", str(SERVER_DIR / "hook_handler.py")],
+            input=json.dumps({"hook_event_name": "Stop", "session_id": "newest-sid"}).encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(p.returncode, 0)
+        self.assertLess(events_path.stat().st_size, 256 * 1024)
+        self.assertIn("newest-sid", events_path.read_text(encoding="utf-8"))
+
     def test_hud_job_control_helpers_snooze_trigger_cancel(self):
         with core.locked_store(self.timer_dir) as store:
             now = time.time()

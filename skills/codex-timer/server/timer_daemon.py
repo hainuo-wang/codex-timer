@@ -73,24 +73,58 @@ def acquire_singleton(timer_dir: Path):
     return f
 
 
+_ROLLOUT_TAIL_CACHE: dict[str, tuple[tuple[int, int], dict]] = {}
+_EVENTS_CACHE: dict[str, tuple[tuple[int, int], list[dict]]] = {}
+
+
+def _stat_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _inspect_rollout_cached(rpath: Path) -> dict:
+    key = str(rpath)
+    sig = _stat_sig(rpath)
+    if sig is None:
+        _ROLLOUT_TAIL_CACHE.pop(key, None)
+        return {}
+    cached = _ROLLOUT_TAIL_CACHE.get(key)
+    if cached and cached[0] == sig:
+        return cached[1]
+    info = core.inspect_rollout_tail(rpath)
+    if len(_ROLLOUT_TAIL_CACHE) > 64:
+        _ROLLOUT_TAIL_CACHE.clear()
+    _ROLLOUT_TAIL_CACHE[key] = (sig, info)
+    return info
+
+
 def read_hook_events_since(timer_dir: Path, since_epoch: float) -> list[dict]:
     events_path = timer_dir / "events.jsonl"
-    if not events_path.is_file():
+    sig = _stat_sig(events_path)
+    if sig is None:
         return []
-    out: list[dict] = []
-    try:
-        for line in events_path.read_text(encoding="utf-8", errors="replace").splitlines()[-200:]:
-            if not line.startswith("{"):
-                continue
-            try:
-                ev = json.loads(line)
-            except Exception:
-                continue
-            if float(ev.get("ts", 0)) > since_epoch:
-                out.append(ev)
-    except OSError:
-        pass
-    return out
+    key = str(events_path)
+    cached = _EVENTS_CACHE.get(key)
+    if cached and cached[0] == sig:
+        all_events = cached[1]
+    else:
+        all_events = []
+        try:
+            for line in events_path.read_text(encoding="utf-8", errors="replace").splitlines()[-200:]:
+                if not line.startswith("{"):
+                    continue
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                all_events.append(ev)
+        except OSError:
+            return []
+        _EVENTS_CACHE[key] = (sig, all_events)
+    return [ev for ev in all_events if float(ev.get("ts", 0)) > since_epoch]
 
 
 def check_early_cancel(timer_dir: Path, job: dict) -> str | None:
@@ -124,7 +158,7 @@ def check_early_cancel(timer_dir: Path, job: dict) -> str | None:
         if rpath.is_file():
             baseline_ts = str(job.get("baseline_last_task_started_ts") or "")
             baseline_tid = str(job.get("baseline_turn_id") or "")
-            info = core.inspect_rollout_tail(rpath)
+            info = _inspect_rollout_cached(rpath)
             cur_ts = info.get("last_task_started_ts") or ""
             cur_tid = info.get("last_turn_id") or ""
             cur_ts_ep = core.parse_iso_epoch(cur_ts)
@@ -352,57 +386,99 @@ def run_daemon(timer_dir: Path, startup_check: bool = False) -> int:
     recover_stale_firing_jobs(timer_dir)
     idle_since: float | None = None
     in_flight: list[threading.Thread] = []
+    jobs_path = timer_dir / "jobs.json"
+    events_path = timer_dir / "events.jsonl"
+    last_jobs_sig: tuple[int, int] | None = None
+    last_events_sig: tuple[int, int] | None = None
+    watched_rollouts: dict[Path, tuple[int, int] | None] = {}
+    next_due_epoch: float = 0.0
+    has_probe_pending = False
+    cached_has_active = False
+    cached_has_hud_work = False
 
     try:
         while True:
             in_flight = [t for t in in_flight if t.is_alive()]
+            now = time.time()
+            cur_jobs_sig = _stat_sig(jobs_path)
+            cur_events_sig = _stat_sig(events_path)
+            rollout_changed = any(_stat_sig(rp) != prev for rp, prev in watched_rollouts.items())
+            needs_scan = (
+                last_jobs_sig is None
+                or cur_jobs_sig != last_jobs_sig
+                or cur_events_sig != last_events_sig
+                or rollout_changed
+                or has_probe_pending
+                or (cached_has_active and now >= next_due_epoch)
+            )
+
             to_fire: list[tuple[dict, float, float]] = []
-            has_active = False
-            has_hud_work = False
+            has_active = cached_has_active
+            has_hud_work = cached_has_hud_work
 
-            with core.locked_store(timer_dir) as store:
-                now = time.time()
-                for job in store["jobs"]:
-                    if job.get("attention_required") or job.get("status") in ("paused", "paused_unpicked"):
-                        has_hud_work = True
-                    if job.get("status") != "scheduled":
-                        continue
+            if needs_scan:
+                has_active = False
+                has_hud_work = False
+                has_probe_pending = False
+                next_due_epoch = float("inf")
+                new_watched: dict[Path, tuple[int, int] | None] = {}
 
-                    # 1. Check early cancellation condition
-                    reason = check_early_cancel(timer_dir, job)
-                    if reason:
-                        job["status"] = "cancelled_early"
-                        job["cancel_reason"] = reason
-                        job["updated_at_epoch"] = now
-                        log_line(timer_dir, f"job={job['id']} {reason}")
-                        continue
+                with core.locked_store(timer_dir) as store:
+                    now = time.time()
+                    for job in store["jobs"]:
+                        if job.get("attention_required") or job.get("status") in ("paused", "paused_unpicked"):
+                            has_hud_work = True
+                        if job.get("status") != "scheduled":
+                            continue
 
-                    next_fire = float(job.get("next_fire_epoch", 0))
-                    if now >= next_fire:
-                        job["fire_count"] = int(job.get("fire_count", 0)) + 1
-                        job["updated_at_epoch"] = now
-                        snap = json.loads(json.dumps(job))
-                        if job["kind"] == "timer":
-                            job["status"] = "firing"
-                        else:
-                            max_it = job.get("max_iterations")
-                            if max_it is not None and job["fire_count"] >= int(max_it):
-                                job["status"] = "completed"
-                                job["next_fire_epoch"] = None
-                                job["next_fire_at"] = None
+                        # 1. Check early cancellation condition
+                        reason = check_early_cancel(timer_dir, job)
+                        if reason:
+                            job["status"] = "cancelled_early"
+                            job["cancel_reason"] = reason
+                            job["updated_at_epoch"] = now
+                            log_line(timer_dir, f"job={job['id']} {reason}")
+                            continue
+
+                        next_fire = float(job.get("next_fire_epoch", 0))
+                        if now >= next_fire:
+                            job["fire_count"] = int(job.get("fire_count", 0)) + 1
+                            job["updated_at_epoch"] = now
+                            snap = json.loads(json.dumps(job))
+                            if job["kind"] == "timer":
+                                job["status"] = "firing"
                             else:
-                                nxt = core.next_cron_epoch(
-                                    job["cron_expression"],
-                                    after_epoch=now,
-                                    exact_timing=bool(job.get("exact_timing", False)),
-                                    jitter_seed=job["id"],
-                                )
-                                job["next_fire_epoch"] = nxt
-                                job["next_fire_at"] = core.now_iso(nxt)
-                                has_active = True
-                        to_fire.append((snap, now, next_fire))
-                    else:
-                        has_active = True
+                                max_it = job.get("max_iterations")
+                                if max_it is not None and job["fire_count"] >= int(max_it):
+                                    job["status"] = "completed"
+                                    job["next_fire_epoch"] = None
+                                    job["next_fire_at"] = None
+                                else:
+                                    nxt = core.next_cron_epoch(
+                                        job["cron_expression"],
+                                        after_epoch=now,
+                                        exact_timing=bool(job.get("exact_timing", False)),
+                                        jitter_seed=job["id"],
+                                    )
+                                    job["next_fire_epoch"] = nxt
+                                    job["next_fire_at"] = core.now_iso(nxt)
+                                    has_active = True
+                                    next_due_epoch = min(next_due_epoch, nxt)
+                            to_fire.append((snap, now, next_fire))
+                        else:
+                            has_active = True
+                            next_due_epoch = min(next_due_epoch, next_fire)
+                            if job.get("_cancel_probe_since"):
+                                has_probe_pending = True
+                            if job.get("kind") == "timer" and (job.get("timer_condition") or "never") != "never" and job.get("rollout_path"):
+                                rp = Path(job["rollout_path"])
+                                new_watched[rp] = _stat_sig(rp)
+
+                last_jobs_sig = _stat_sig(jobs_path)
+                last_events_sig = cur_events_sig
+                watched_rollouts = new_watched
+                cached_has_active = has_active
+                cached_has_hud_work = has_hud_work
 
             for snap, fire_ep, intended_ep in to_fire:
                 t = threading.Thread(
@@ -415,10 +491,10 @@ def run_daemon(timer_dir: Path, startup_check: bool = False) -> int:
 
             if has_active or in_flight:
                 idle_since = None
-                if has_active or has_hud_work:
+                if needs_scan and (has_active or has_hud_work):
                     core.ensure_hud_running(timer_dir)
             else:
-                if has_hud_work:
+                if needs_scan and has_hud_work:
                     core.ensure_hud_running(timer_dir)
                 if idle_since is None:
                     idle_since = time.monotonic()

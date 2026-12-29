@@ -155,10 +155,14 @@ def save_store(store: dict, timer_dir: Path | None = None) -> None:
 def locked_store(timer_dir: Path | None = None):
     tdir = timer_dir or get_timer_dir()
     tdir.mkdir(parents=True, exist_ok=True)
+    jobs_path = tdir / "jobs.json"
     with file_lock(tdir / "jobs.lock"):
         store = load_store(tdir)
+        before = json.dumps(store, ensure_ascii=False, sort_keys=True)
         yield store
-        save_store(store, tdir)
+        after = json.dumps(store, ensure_ascii=False, sort_keys=True)
+        if after != before or not jobs_path.is_file():
+            save_store(store, tdir)
 
 
 # ---------------------------------------------------------------------------
@@ -508,13 +512,36 @@ def resolve_calling_thread_detailed(
     if sessions_dir.is_dir():
         now = time.time()
         all_files: list[tuple[float, Path]] = []
-        for p in sessions_dir.rglob("*.jsonl"):
+        # Fast path: check today/yesterday YYYY/MM/DD directories (local & UTC) before full rglob
+        recent_dirs: list[Path] = []
+        seen_dirs: set[Path] = set()
+        for dt_ref in (
+            datetime.fromtimestamp(now).astimezone(),
+            datetime.fromtimestamp(now - 86400).astimezone(),
+            datetime.fromtimestamp(now, tz=datetime.now().astimezone().tzinfo) + timedelta(days=1),
+        ):
+            d = sessions_dir / f"{dt_ref.year:04d}" / f"{dt_ref.month:02d}" / f"{dt_ref.day:02d}"
+            if d not in seen_dirs and d.is_dir():
+                seen_dirs.add(d)
+                recent_dirs.append(d)
+
+        scan_iter = (p for d in recent_dirs for p in d.glob("*.jsonl")) if recent_dirs else sessions_dir.rglob("*.jsonl")
+        for p in scan_iter:
             try:
                 mt = p.stat().st_mtime
             except OSError:
                 continue
             if now - mt <= 86400:
                 all_files.append((mt, p))
+        if not all_files and recent_dirs:
+            # Fallback for non-standard/flat layouts (e.g. custom tests)
+            for p in sessions_dir.rglob("*.jsonl"):
+                try:
+                    mt = p.stat().st_mtime
+                except OSError:
+                    continue
+                if now - mt <= 86400:
+                    all_files.append((mt, p))
         all_files.sort(key=lambda item: item[0], reverse=True)
         for mt, p in all_files[:25]:
             info = inspect_rollout_tail(p)
