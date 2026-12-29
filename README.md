@@ -1,5 +1,9 @@
 # codex-timer
 
+[![Offline tests](https://github.com/hainuo-wang/codex-timer/actions/workflows/tests.yml/badge.svg)](https://github.com/hainuo-wang/codex-timer/actions/workflows/tests.yml)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 Non-blocking one-shot timers and recurring cron wakeups for **OpenAI Codex Desktop & CLI** — bringing Antigravity-style reactive `schedule` loops to Codex using only the Python standard library and the official `codex queue --thread <id> --resume` CLI.
 
 无需 `sleep` 阻塞终端、无需空转烧 token：为 **Codex 桌面端 / CLI** 提供一次性倒计时与周期 cron 调度，设完即结束当前轮次，到点由独立持久化后台进程自动唤醒**同一个 Codex 会话**继续执行（适用于长时间训练/评测巡检、CI 监控、定时汇总等 7×24 自治工作流）。
@@ -13,12 +17,12 @@ Non-blocking one-shot timers and recurring cron wakeups for **OpenAI Codex Deskt
 Long-running autonomous workflows (e.g., monitoring GPU training runs, harvesting evaluation metrics, launching follow-up jobs overnight) should not hold an open shell `sleep` or burn tokens busy-polling:
 
 1. **Zero-token waiting & zero-config adoption**: Call `schedule(duration_seconds=1800, prompt="...")` and immediately end the turn. Zero tokens are spent while waiting. `timer_mcp.py` returns MCP `initialize.instructions`, and `install.py` cleanly disables Codex's competing blocking `sleep_tool` (`--keep-sleep-tool` to opt out) — so every new Codex session uses `codex-timer` automatically **without editing `AGENTS.md`**.
-2. **Automatic in-place wakeup with clean chat bubbles**: A detached single-instance background daemon (`pythonw.exe` on Windows, detached session on macOS/Linux) tracks wall-clock time across hours, overnight waits, and MCP restarts, then wakes the exact same Codex thread via `codex queue --thread <id> --resume --message ...`. Short 1-line prompts inline directly; long/multiline prompts send a compact 1-line wakeup bubble (`Call schedule_claim(...)`) so your chat history stays clean.
+2. **Automatic in-place wakeup with token-efficient compact bubbles**: A detached single-instance background daemon (`pythonw.exe` on Windows, detached session on macOS/Linux) tracks wall-clock time across hours, overnight waits, and MCP restarts, then wakes the exact same Codex thread via `codex queue --thread <id> --resume --message ...`. Prompts up to 500 characters are neatly collapsed into a compact single-line inline wakeup (saving an extra LLM round-trip in long 300k-token sessions); longer prompts automatically switch to a 1-line `schedule_claim(...)` cue (configurable via `CODEX_TIMER_MODE=auto|inline|claim` and `CODEX_TIMER_INLINE_LIMIT`).
 3. **Smart early cancellation, crash recovery & queue-storm protection**:
    - One-shot timers default to `timer_condition="any"` — manual user messages automatically cancel stale timers, while sibling timer wakeups on the same thread **do not** cancel remaining timers (pass `timer_condition="never"` to fire regardless).
    - **Sleep & crash resilience**: On startup, the daemon automatically recovers jobs interrupted mid-`firing`, and includes `late=+Xm` / `late_by_seconds` when waking after laptop sleep.
    - **Cron circuit breaker & alerts**: After queuing a wakeup, the daemon watches the thread rollout for pickup confirmation; if Codex Desktop hasn't started the turn within 25s, it fires an OS notification **and** pins an amber/red alert card in the HUD (`Retry` / `Dismiss`). Crons auto-pause (`paused_unpicked`) after 2 consecutive unpicked ticks so a closed Desktop app can never cause a token-burning backlog storm.
-4. **Floating corner countdown HUD (zero extra deps)**: Automatically appears in the bottom-right corner whenever timers or unconfirmed alerts exist (default expanded card with live countdowns, progress bars, click-to-expand full prompt, `+5m` / `+15m` snooze, `Pause`/`Resume` for crons, `Fire Now`, `Cancel`, multi-session short IDs, draggable position, collapsible pill, auto-hidden when idle). Opt out via `python install.py --no-hud` or `CODEX_TIMER_HUD=0`.
+4. **Floating corner countdown HUD (zero extra deps)**: Automatically appears in the bottom-right corner whenever timers or unconfirmed alerts exist (default expanded card with live countdowns, progress bars, click-to-expand full prompt, `+5m` / `+15m` snooze, `Pause`/`Resume` for crons, `Fire Now`, `Cancel`, one-click `Focus Codex` on alert cards, multi-session short IDs, draggable position with double-click header reset, collapsible pill, auto-hidden when idle). Opt out via `python install.py --no-hud` or `CODEX_TIMER_HUD=0`.
 5. **Full Antigravity-style controls**:
    - One-shot timers (`duration_seconds`, up to 30 days) with `replace_existing` and `timer_condition` (`"any"` / `"never"` / `<sender_id>`).
    - Standard 5-field cron (`cron_expression`, plus `@hourly`, `@daily`, `@weekly`, `@monthly`) with `max_iterations`, `is_daemon`, and optional `exact_timing` (jittered by default).

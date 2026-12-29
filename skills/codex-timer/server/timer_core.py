@@ -27,7 +27,7 @@ else:
 
 DEFAULT_CODEX_HOME = Path.home() / ".codex"
 MAX_FINISHED_HISTORY = 100
-DEFAULT_INLINE_LIMIT = 120
+DEFAULT_INLINE_LIMIT = 500
 CRON_ALIASES = {
     "@hourly": "0 * * * *",
     "@daily": "0 0 * * *",
@@ -684,13 +684,32 @@ def _fmt_late_suffix(late_seconds: int) -> str:
     return f" | late=+{m}m{s:02d}s" if m else f" | late=+{s}s"
 
 
+def _collapse_prompt_inline(prompt: str) -> str:
+    """Collapse blank/multi-line prompt into a compact single-line string to save an LLM turn."""
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in prompt.strip().splitlines()]
+    lines = [ln for ln in lines if ln]
+    return " | ".join(lines) if len(lines) > 1 else (lines[0] if lines else "")
+
+
 def format_wakeup_message(job: dict, fire_epoch: float, late_by_seconds: int = 0) -> str:
     fired_hhmmss = datetime.fromtimestamp(fire_epoch).astimezone().strftime("%H:%M:%S")
     kind = job.get("kind", "timer")
     prompt = str(job.get("prompt") or "")
     force_inline = bool(job.get("inline_prompt", False))
+    mode = os.environ.get("CODEX_TIMER_MODE", "auto").strip().lower()
     limit = _inline_limit()
-    use_inline = force_inline or ("\n" not in prompt and len(prompt) <= limit)
+    collapsed = _collapse_prompt_inline(prompt)
+
+    if force_inline or mode == "inline":
+        use_inline = True
+        inline_text = prompt if force_inline else collapsed
+    elif mode == "claim":
+        use_inline = False
+        inline_text = ""
+    else:
+        use_inline = len(collapsed) <= limit
+        inline_text = collapsed
+
     late_tag = _fmt_late_suffix(int(late_by_seconds))
 
     if kind == "cron":
@@ -702,7 +721,7 @@ def format_wakeup_message(job: dict, fire_epoch: float, late_by_seconds: int = 0
         prefix = f"[Timer Fired | id={job['id']} | {fired_hhmmss}{late_tag}]"
 
     if use_inline:
-        return f"{prefix} {prompt}"
+        return f"{prefix} {inline_text}"
 
     preview = _compact_preview(prompt)
     return f'{prefix} {preview} — Call schedule_claim(job_id="{job["id"]}") for full instructions.'

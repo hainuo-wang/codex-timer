@@ -109,16 +109,16 @@ class CodexTimerTests(unittest.TestCase):
                     core.parse_cron(bad)
 
     def test_wakeup_message_short_inline_vs_long_claim(self):
-        short_job = {"id": "tmr_short1", "kind": "timer", "prompt": "Check build status now"}
+        short_job = {"id": "tmr_short1", "kind": "timer", "prompt": "Check build status now\nStep 2 verify"}
         msg_short = core.format_wakeup_message(short_job, time.time())
         self.assertNotIn("\n", msg_short)
-        self.assertIn("Check build status now", msg_short)
+        self.assertIn("Check build status now | Step 2 verify", msg_short)
         self.assertNotIn("schedule_claim", msg_short)
 
         long_job = {
             "id": "tmr_long1",
             "kind": "timer",
-            "prompt": "19:45 check: 1) harvest eval metrics\n2) inspect logs\n3) launch next run immediately",
+            "prompt": "19:45 check: " + ("harvest eval metrics and inspect logs; " * 20),
         }
         msg_long = core.format_wakeup_message(long_job, time.time())
         self.assertNotIn("\n", msg_long)
@@ -127,8 +127,20 @@ class CodexTimerTests(unittest.TestCase):
 
         forced_inline = {**long_job, "inline_prompt": True}
         msg_forced = core.format_wakeup_message(forced_inline, time.time())
-        self.assertIn("launch next run immediately", msg_forced)
+        self.assertIn("harvest eval metrics", msg_forced)
         self.assertNotIn("schedule_claim", msg_forced)
+
+        # CODEX_TIMER_MODE=claim forces compact 1-line claim cue even for short prompts
+        old_mode = os.environ.get("CODEX_TIMER_MODE")
+        try:
+            os.environ["CODEX_TIMER_MODE"] = "claim"
+            msg_claim = core.format_wakeup_message(short_job, time.time())
+            self.assertIn('schedule_claim(job_id="tmr_short1")', msg_claim)
+        finally:
+            if old_mode is None:
+                os.environ.pop("CODEX_TIMER_MODE", None)
+            else:
+                os.environ["CODEX_TIMER_MODE"] = old_mode
 
     def test_rollout_thread_resolution_prefers_prompt_and_active_turn(self):
         self._write_rollout(
@@ -208,7 +220,7 @@ class CodexTimerTests(unittest.TestCase):
             "tid-live-1", str(self.root), "vscode",
             [{"timestamp": _utc_iso(-5), "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}],
         )
-        tricky_prompt = 'Check build & 100% | grep "OK" > /tmp/a\n第二行: step 2+3 🔥'
+        tricky_prompt = ('Check build & 100% | grep "OK" > /tmp/a\n第二行: step 2+3 🔥 ' + ("detailed instructions " * 30)).strip()
 
         resps = self._mcp_exchange(
             [

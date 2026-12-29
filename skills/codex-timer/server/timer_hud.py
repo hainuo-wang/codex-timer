@@ -120,6 +120,60 @@ def apply_windows_window_styles(root: tk.Tk) -> None:
         pass
 
 
+def focus_codex_window() -> bool:
+    """Best-effort bring Codex Desktop window to foreground when user explicitly clicks '切到 Codex'."""
+    try:
+        if os.name == "nt":
+            u32 = ctypes.windll.user32
+            WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+            u32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+            u32.IsWindowVisible.restype = ctypes.c_bool
+            u32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+            u32.GetWindowTextLengthW.restype = ctypes.c_int
+            u32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+            u32.GetWindowTextW.restype = ctypes.c_int
+            u32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            u32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+            target_hwnd = []
+
+            def _cb(hwnd, _lparam):
+                if not u32.IsWindowVisible(hwnd):
+                    return True
+                ln = u32.GetWindowTextLengthW(hwnd)
+                if ln <= 0 or ln > 256:
+                    return True
+                buf = ctypes.create_unicode_buffer(ln + 1)
+                u32.GetWindowTextW(hwnd, buf, ln + 1)
+                title = buf.value.strip()
+                if title == "Codex" or title.startswith("Codex ") or title.endswith(" - Codex") or title.endswith(" — Codex"):
+                    target_hwnd.append(hwnd)
+                    return False
+                return True
+
+            u32.EnumWindows(WNDENUMPROC(_cb), 0)
+            if target_hwnd:
+                SW_RESTORE = 9
+                u32.ShowWindow(target_hwnd[0], SW_RESTORE)
+                u32.SetForegroundWindow(target_hwnd[0])
+                return True
+            return False
+        if sys.platform == "darwin":
+            import shutil
+            import subprocess
+            osa = shutil.which("osascript")
+            if osa:
+                subprocess.Popen(
+                    [osa, "-e", 'tell application "Codex" to activate'],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def acquire_hud_singleton(timer_dir: Path):
     timer_dir.mkdir(parents=True, exist_ok=True)
     lock_path = timer_dir / "hud.lock"
@@ -241,6 +295,14 @@ class CodexTimerHUD:
         widget.bind("<ButtonPress-1>", self._on_drag_start, add="+")
         widget.bind("<B1-Motion>", self._on_drag_move, add="+")
         widget.bind("<ButtonRelease-1>", self._on_drag_end, add="+")
+        widget.bind("<Double-Button-1>", self._on_reset_pos, add="+")
+
+    def _on_reset_pos(self, _event=None) -> None:
+        self.custom_pos = None
+        self.prefs.pop("x", None)
+        self.prefs.pop("y", None)
+        save_ui_prefs(self.timer_dir, self.prefs)
+        self._place_window()
 
     def _on_drag_start(self, event) -> None:
         self._drag_dx = event.x_root - self.root.winfo_x()
@@ -409,10 +471,11 @@ class CodexTimerHUD:
 
         btns = tk.Frame(r2, bg=bg_col)
         btns.pack(side="right")
+        self._make_btn(btns, "切到Codex", ACCENT, focus_codex_window).pack(side="left", padx=(0, 3))
         if is_breaker:
-            self._make_btn(btns, "恢复", GREEN, lambda i=jid: self._run_action(core.resume_job, i, self.timer_dir)).pack(side="left", padx=(0, 4))
+            self._make_btn(btns, "恢复", GREEN, lambda i=jid: self._run_action(core.resume_job, i, self.timer_dir)).pack(side="left", padx=(0, 3))
         else:
-            self._make_btn(btns, "重试", FG_PRIMARY, lambda i=jid: self._run_action(core.retry_job_delivery, i, self.timer_dir)).pack(side="left", padx=(0, 4))
+            self._make_btn(btns, "重试", FG_PRIMARY, lambda i=jid: self._run_action(core.retry_job_delivery, i, self.timer_dir)).pack(side="left", padx=(0, 3))
         self._make_btn(btns, "忽略", FG_MUTED, lambda i=jid: self._run_action(core.dismiss_attention, i, self.timer_dir)).pack(side="left")
 
     def _build_expanded(self, active: list[dict], alerts: list[dict], labels: dict[str, str], now: float) -> None:
