@@ -969,6 +969,134 @@ class CodexTimerTests(unittest.TestCase):
         self.assertEqual(sib["baseline_turn_id"], "t1")
         self.assertNotIn("_cancel_probe_since", sib)
 
+    def test_turn_aborted_not_in_turn_and_historical_job_id_no_false_confirm_and_failed_cron_breaker(self):
+        # 1. Session ended by turn_aborted (no task_complete) MUST have in_turn=False
+        aborted = self._write_rollout(
+            "tid-aborted",
+            str(self.root),
+            "vscode",
+            [
+                {"timestamp": _utc_iso(-20), "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t_ab"}},
+                {"timestamp": _utc_iso(-15), "type": "event_msg", "payload": {"type": "turn_aborted", "reason": "interrupted"}},
+            ],
+        )
+        info = core.inspect_rollout_tail(aborted)
+        self.assertFalse(info["in_turn"])
+
+        # 2. Historical job_id already in rollout (from MCP schedule() output) + unrelated appended line
+        #    MUST NOT falsely confirm Desktop pickup!
+        rollout_hist = self._write_rollout(
+            "tid-hist-id",
+            str(self.root),
+            "vscode",
+            [
+                {"timestamp": _utc_iso(-20), "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t0"}},
+                {"timestamp": _utc_iso(-19), "type": "response_item", "payload": {"type": "function_call_output", "output": '{"job":{"id":"tmr_hist_01"}}'}},
+                {"timestamp": _utc_iso(-18), "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t0"}},
+            ],
+        )
+        now = time.time()
+        with core.locked_store(self.timer_dir) as st:
+            st["jobs"].append({
+                "id": "tmr_hist_01",
+                "kind": "timer",
+                "status": "firing",
+                "thread_id": "tid-hist-id",
+                "rollout_path": str(rollout_hist),
+                "prompt": "check",
+                "created_at_epoch": now - 10,
+                "updated_at_epoch": now,
+                "next_fire_epoch": now,
+                "fire_count": 1,
+                "deliveries": [],
+            })
+
+        # Write a failing mock CLI for cron failure breaker check too
+        fail_cli = self.root / "fail_codex.py"
+        fail_cli.write_text("import sys; sys.stderr.write('thread not found\\n'); sys.exit(1)\n", encoding="utf-8")
+
+        old_env = {k: os.environ.get(k) for k in ("CODEX_TIMER_CLI", "MOCK_CODEX_LOG", "CODEX_TIMER_NOTIFY", "CODEX_TIMER_HUD")}
+        old_confirm = daemon_mod.DELIVERY_CONFIRM_WINDOW_S
+        old_breaker = daemon_mod.CRON_BREAKER_THRESHOLD
+        try:
+            os.environ["CODEX_TIMER_CLI"] = str(self.mock_cli)
+            os.environ["MOCK_CODEX_LOG"] = str(self.mock_log)
+            os.environ["CODEX_TIMER_NOTIFY"] = "0"
+            os.environ["CODEX_TIMER_HUD"] = "0"
+            daemon_mod.DELIVERY_CONFIRM_WINDOW_S = 1.0
+            daemon_mod.CRON_BREAKER_THRESHOLD = 2
+
+            # Append unrelated token_count line concurrently while confirm window polls
+            import threading
+            def _append_noise():
+                time.sleep(0.2)
+                with open(rollout_hist, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"timestamp": _utc_iso(0), "type": "event_msg", "payload": {"type": "token_count"}}) + "\n")
+            th = threading.Thread(target=_append_noise)
+            th.start()
+            snap = core.load_store(self.timer_dir)["jobs"][0]
+            daemon_mod._deliver_job_worker(self.timer_dir, snap, time.time(), now)
+            th.join()
+
+            j_hist = next(j for j in core.load_store(self.timer_dir)["jobs"] if j["id"] == "tmr_hist_01")
+            self.assertFalse(j_hist["deliveries"][-1]["delivery_confirmed"])
+            self.assertTrue(j_hist["attention_required"])
+
+            # Explicit retry_job_delivery sets timer_condition='never' so prior turns cannot cancel it early
+            with core.locked_store(self.timer_dir) as st:
+                st["jobs"][0]["timer_condition"] = "any"
+            # Verify retry mutation without spawning detached daemon by checking directly after mocking ensure_daemon_running
+            orig_ensure = core.ensure_daemon_running
+            core.ensure_daemon_running = lambda *a, **kw: {"running": False, "pid": None}
+            try:
+                retried = core.retry_job_delivery("tmr_hist_01", self.timer_dir)
+                self.assertIsNotNone(retried)
+                self.assertEqual(retried["timer_condition"], "never")
+                self.assertEqual(retried["status"], "scheduled")
+            finally:
+                core.ensure_daemon_running = orig_ensure
+
+            # 3. Consecutive failed codex queue calls on a cron trip paused_unpicked breaker
+            os.environ["CODEX_TIMER_CLI"] = str(fail_cli)
+            with core.locked_store(self.timer_dir) as st:
+                st["jobs"].append({
+                    "id": "tmr_fail_cron",
+                    "kind": "cron",
+                    "status": "scheduled",
+                    "thread_id": "tid-missing",
+                    "prompt": "broken cron",
+                    "cron_expression": "*/15 * * * *",
+                    "created_at_epoch": now,
+                    "updated_at_epoch": now,
+                    "next_fire_epoch": now + 900,
+                    "fire_count": 1,
+                    "deliveries": [],
+                })
+            # Patch time.sleep briefly inside _deliver_job_worker retry backoffs so test stays fast
+            orig_sleep = daemon_mod.time.sleep
+            daemon_mod.time.sleep = lambda _s: None
+            try:
+                c_snap = next(j for j in core.load_store(self.timer_dir)["jobs"] if j["id"] == "tmr_fail_cron")
+                daemon_mod._deliver_job_worker(self.timer_dir, c_snap, time.time(), now)
+                c1 = next(j for j in core.load_store(self.timer_dir)["jobs"] if j["id"] == "tmr_fail_cron")
+                self.assertEqual(c1["status"], "scheduled")
+                self.assertEqual(c1["consecutive_unconfirmed"], 1)
+
+                daemon_mod._deliver_job_worker(self.timer_dir, c1, time.time(), now)
+                c2 = next(j for j in core.load_store(self.timer_dir)["jobs"] if j["id"] == "tmr_fail_cron")
+                self.assertEqual(c2["status"], "paused_unpicked")
+                self.assertTrue(c2["attention_required"])
+            finally:
+                daemon_mod.time.sleep = orig_sleep
+        finally:
+            daemon_mod.DELIVERY_CONFIRM_WINDOW_S = old_confirm
+            daemon_mod.CRON_BREAKER_THRESHOLD = old_breaker
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

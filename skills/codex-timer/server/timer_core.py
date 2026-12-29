@@ -435,6 +435,7 @@ def _inspect_rollout_tail_once(rollout_path: Path, tail_bytes: int) -> dict:
             if (
                 '"task_started"' not in line
                 and '"task_complete"' not in line
+                and '"turn_aborted"' not in line
                 and '"turn_context"' not in line
                 and '"UserMessage"' not in line
                 and '"user_message"' not in line
@@ -472,10 +473,10 @@ def _inspect_rollout_tail_once(rollout_path: Path, tail_bytes: int) -> dict:
                 info["task_started_count"] += 1
                 info["last_task_started_ts"] = ts
                 last_ev = "task_started"
-            elif ev_t == "task_complete":
+            elif ev_t in ("task_complete", "turn_aborted"):
                 info["task_complete_count"] += 1
                 info["last_task_complete_ts"] = ts
-                last_ev = "task_complete"
+                last_ev = ev_t
             elif ev_t == "user_message" and pl.get("message"):
                 txt = str(pl["message"]).strip()
                 if txt and not _is_codex_internal_user_wrapper(txt):
@@ -1104,6 +1105,9 @@ def retry_job_delivery(job_id: str, timer_dir: Path | None = None) -> dict | Non
                 j["consecutive_unconfirmed"] = 0
                 j["attention_required"] = False
                 j.pop("attention_reason", None)
+                if j.get("kind") == "timer":
+                    # Explicit manual retry fires immediately; never let prior turns cancel it early.
+                    j["timer_condition"] = "never"
                 j["next_fire_epoch"] = now - 0.1
                 j["next_fire_at"] = now_iso(now)
                 j["updated_at_epoch"] = now

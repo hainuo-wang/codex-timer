@@ -378,7 +378,8 @@ def install(
 
     hooks_changed = False
     if with_hooks:
-        old_hooks = json.loads(hooks_path.read_text(encoding="utf-8")) if hooks_path.is_file() else {}
+        raw_hooks = hooks_path.read_text(encoding="utf-8").strip() if hooks_path.is_file() else ""
+        old_hooks = json.loads(raw_hooks) if raw_hooks else {}
         new_hooks, hooks_changed = upsert_hooks_data(old_hooks, build_hook_command(python_exe, hook_script))
 
     if not dry_run:

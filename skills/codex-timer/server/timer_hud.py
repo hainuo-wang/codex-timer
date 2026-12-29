@@ -453,8 +453,10 @@ class CodexTimerHUD:
 
     def _build_alert_card(self, job: dict, label: str) -> None:
         jid = job["id"]
-        is_failed = job.get("status") == "failed"
+        delivs = job.get("deliveries") or []
+        last_failed = bool(delivs) and delivs[-1].get("ok") is False
         is_breaker = job.get("status") == "paused_unpicked"
+        is_failed = job.get("status") == "failed" or (last_failed and not is_breaker)
         border_col = RED if is_failed else AMBER
         bg_col = BG_ALERT_ERR if is_failed else BG_ALERT
 

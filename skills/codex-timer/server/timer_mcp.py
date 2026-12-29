@@ -27,7 +27,7 @@ sys.stdout = sys.stderr
 import timer_core as core  # noqa: E402
 
 SERVER_NAME = "codex-timer"
-SERVER_VERSION = "1.3.5"
+SERVER_VERSION = "1.3.6"
 SUPPORTED_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INSTRUCTIONS = (
     "codex-timer provides non-blocking one-shot timers and cron wakeups for Codex. "
@@ -83,6 +83,10 @@ def tool_schedule(args: dict) -> dict:
 
     dur = args.get("duration_seconds")
     cron_expr = args.get("cron_expression")
+    if isinstance(cron_expr, str) and not cron_expr.strip():
+        cron_expr = None
+    if isinstance(dur, str) and not dur.strip():
+        dur = None
     if (dur is None) == (cron_expr is None):
         raise ValueError("Specify exactly one of 'duration_seconds' (one-shot timer) or 'cron_expression' (recurring cron)")
 

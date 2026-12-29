@@ -271,6 +271,7 @@ def _deliver_job_worker(timer_dir: Path, job_snapshot: dict, fire_epoch: float, 
     }
 
     # Persist immediate queue outcome
+    failed_breaker_tripped = False
     with core.locked_store(timer_dir) as store:
         for j in store["jobs"]:
             if j["id"] == job_id:
@@ -285,19 +286,33 @@ def _deliver_job_worker(timer_dir: Path, job_snapshot: dict, fire_epoch: float, 
                     j["last_error"] = delivery_entry["stderr"]
                     j["attention_required"] = True
                     j["attention_reason"] = f"codex queue failed (rc={delivery_entry['returncode']})"
+                    unconf = int(j.get("consecutive_unconfirmed", 0)) + 1
+                    j["consecutive_unconfirmed"] = unconf
+                    if (
+                        j.get("kind") == "cron"
+                        and j.get("status") == "scheduled"
+                        and CRON_BREAKER_THRESHOLD > 0
+                        and unconf >= CRON_BREAKER_THRESHOLD
+                    ):
+                        j["status"] = "paused_unpicked"
+                        j["attention_reason"] = (
+                            f"Auto-paused after {unconf} consecutive failed cron deliveries (rc={delivery_entry['returncode']})"
+                        )
+                        failed_breaker_tripped = True
                 break
 
     log_line(
         timer_dir,
         f"job={job_id} thread={thread_id} kind={job_snapshot['kind']} ok={delivery_entry['ok']} "
-        f"late_s={late_by} qmsg={delivery_entry['queue_message_id']}",
+        f"late_s={late_by} qmsg={delivery_entry['queue_message_id']} breaker_tripped={failed_breaker_tripped}",
     )
 
     if not delivery_entry["ok"]:
         core.send_os_notification(
-            f"codex-timer: Delivery failed ({job_id})",
+            f"codex-timer: {'Cron auto-paused' if failed_breaker_tripped else 'Delivery failed'} ({job_id})",
             f"Failed to queue wakeup for thread {thread_id[:8]}: {delivery_entry['stderr'][:120]}",
         )
+        core.ensure_hud_running(timer_dir)
         return
 
     # Non-blocking confirmation check: observe whether Codex Desktop picked up the queued turn
@@ -316,10 +331,19 @@ def _deliver_job_worker(timer_dir: Path, job_snapshot: dict, fire_epoch: float, 
                     info = core.inspect_rollout_tail(rollout_path)
                     cur_ts = str(info.get("last_task_started_ts") or "")
                     cur_tid = str(info.get("last_turn_id") or "")
+                    # Read ONLY newly appended bytes when matching job_id so historical
+                    # schedule() tool responses or prior cron ticks cannot false-confirm pickup.
+                    appended_text = ""
+                    try:
+                        with open(rollout_path, "rb") as rf:
+                            rf.seek(size_before)
+                            appended_text = rf.read(min(cur_size - size_before, 262144)).decode("utf-8", errors="replace")
+                    except OSError:
+                        pass
                     if (
                         (cur_ts and cur_ts > ts_before)
                         or (tid_before and cur_tid and cur_tid != tid_before)
-                        or job_id in info["tail_text"]
+                        or (job_id in appended_text)
                     ):
                         confirmed = True
                         break
