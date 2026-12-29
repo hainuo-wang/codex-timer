@@ -114,7 +114,7 @@ def check_early_cancel(timer_dir: Path, job: dict) -> str | None:
                 return f"Cancelled early by matching sender {cond}"
 
     # 2. Zero-hook rollout check for TimerCondition == "any":
-    #    detect a brand-new task_started (by monotonic timestamp or turn_id) after scheduling.
+    #    detect a brand-new task_started strictly after created_at_epoch (safe even if baseline was unflushed).
     if cond == "any" and job.get("rollout_path"):
         rpath = Path(job["rollout_path"])
         if rpath.is_file():
@@ -123,7 +123,11 @@ def check_early_cancel(timer_dir: Path, job: dict) -> str | None:
             info = core.inspect_rollout_tail(rpath)
             cur_ts = info.get("last_task_started_ts") or ""
             cur_tid = info.get("last_turn_id") or ""
-            if (cur_ts and cur_ts > baseline_ts) or (baseline_tid and cur_tid and cur_tid != baseline_tid):
+            cur_ts_ep = core.parse_iso_epoch(cur_ts)
+            strictly_after_create = cur_ts_ep is not None and cur_ts_ep > (created_ep + 0.5)
+            new_ts = bool(cur_ts and (not baseline_ts or cur_ts > baseline_ts) and strictly_after_create)
+            new_tid = bool(baseline_tid and cur_tid and cur_tid != baseline_tid and (cur_ts_ep is None or cur_ts_ep > created_ep + 0.5))
+            if new_ts or new_tid:
                 return "Cancelled early: new turn started on thread before timer expiration"
 
     return None
@@ -215,6 +219,14 @@ def _deliver_job_worker(timer_dir: Path, job_snapshot: dict, fire_epoch: float) 
                     j["updated_at_epoch"] = time.time()
                     break
         log_line(timer_dir, f"job={job_id} desktop_pickup_confirmed={confirmed} delay_s={delay_s}")
+        if not confirmed:
+            short_tid = thread_id[:8] if len(thread_id) > 8 else thread_id
+            preview = core._compact_preview(str(job_snapshot.get("prompt") or ""), max_len=60)
+            notified = core.send_os_notification(
+                f"codex-timer: Wakeup pending ({job_id})",
+                f"Queued for thread {short_tid} ({preview}), but Codex Desktop has not picked it up after {int(DELIVERY_CONFIRM_WINDOW_S)}s. Open/resume the thread.",
+            )
+            log_line(timer_dir, f"job={job_id} unconfirmed_os_notification_sent={notified}")
 
 
 def run_daemon(timer_dir: Path) -> int:

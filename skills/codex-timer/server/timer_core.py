@@ -27,6 +27,7 @@ else:
 
 DEFAULT_CODEX_HOME = Path.home() / ".codex"
 MAX_FINISHED_HISTORY = 100
+DEFAULT_INLINE_LIMIT = 120
 CRON_ALIASES = {
     "@hourly": "0 * * * *",
     "@daily": "0 0 * * *",
@@ -572,20 +573,119 @@ def resolve_codex_argv() -> list[str]:
     raise FileNotFoundError("Could not locate 'codex' executable in PATH")
 
 
+def parse_iso_epoch(ts: str | None) -> float | None:
+    if not ts:
+        return None
+    s = ts.strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(s).timestamp()
+    except ValueError:
+        return None
+
+
+def _inline_limit() -> int:
+    raw = os.environ.get("CODEX_TIMER_INLINE_LIMIT", "").strip()
+    if raw.isdigit():
+        return int(raw)
+    return DEFAULT_INLINE_LIMIT
+
+
+def _compact_preview(prompt: str, max_len: int = 56) -> str:
+    first = " ".join(prompt.strip().splitlines()[:1]).strip()
+    first = re.sub(r"\s+", " ", first)
+    if len(first) <= max_len:
+        return first
+    return first[: max_len - 3].rstrip() + "..."
+
+
 def format_wakeup_message(job: dict, fire_epoch: float) -> str:
-    scheduled_str = now_iso(job.get("created_at_epoch"))
-    fired_str = now_iso(fire_epoch)
+    fired_hhmmss = datetime.fromtimestamp(fire_epoch).astimezone().strftime("%H:%M:%S")
     kind = job.get("kind", "timer")
-    header = f"[Scheduled {kind.capitalize()} Fired | id={job['id']} | scheduled={scheduled_str} | fired={fired_str}]"
+    prompt = str(job.get("prompt") or "")
+    force_inline = bool(job.get("inline_prompt", False))
+    limit = _inline_limit()
+    use_inline = force_inline or ("\n" not in prompt and len(prompt) <= limit)
+
     if kind == "cron":
         cnt = int(job.get("fire_count", 0))
         max_it = job.get("max_iterations")
         iter_s = f"{cnt}/{max_it}" if max_it else f"#{cnt}"
-        header = (
-            f"[Scheduled Cron Fired | id={job['id']} | cron={job.get('cron_expression')} "
-            f"| iter={iter_s} | fired={fired_str}]"
-        )
-    return f"{header}\n{job['prompt']}"
+        prefix = f"[Cron Fired | id={job['id']} | {iter_s} | {fired_hhmmss}]"
+    else:
+        prefix = f"[Timer Fired | id={job['id']} | {fired_hhmmss}]"
+
+    if use_inline:
+        return f"{prefix} {prompt}"
+
+    preview = _compact_preview(prompt)
+    return f'{prefix} {preview} — Call schedule_claim(job_id="{job["id"]}") for full instructions.'
+
+
+def send_os_notification(title: str, body: str) -> bool:
+    """Best-effort non-blocking native OS notification for unconfirmed wakeups."""
+    if os.environ.get("CODEX_TIMER_NOTIFY", "1").strip() in ("0", "false", "False", "no"):
+        return False
+    try:
+        if os.name == "nt":
+            # WinRT Toast notification via PowerShell (zero external dependencies)
+            ps = shutil.which("powershell.exe") or shutil.which("powershell")
+            if not ps:
+                return False
+            esc = lambda s: (
+                s.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace('"', "&quot;")
+                .replace("'", "&#39;")
+            )
+            xml_title = esc(title[:100])
+            xml_body = esc(body[:240])
+            script = (
+                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; "
+                "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; "
+                f"$xml = New-Object Windows.Data.Xml.Dom.XmlDocument; "
+                f"$xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{xml_title}</text><text id=\"2\">{xml_body}</text></binding></visual></toast>'); "
+                "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml); "
+                "$notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Codex Timer'); "
+                "$notifier.Show($toast)"
+            )
+            subprocess.Popen(
+                [ps, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            return True
+        if sys.platform == "darwin":
+            osa = shutil.which("osascript")
+            if not osa:
+                return False
+            t_esc = title[:100].replace("\\", "\\\\").replace('"', '\\"')
+            b_esc = body[:240].replace("\\", "\\\\").replace('"', '\\"')
+            subprocess.Popen(
+                [osa, "-e", f'display notification "{b_esc}" with title "{t_esc}"'],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        ns = shutil.which("notify-send")
+        if ns:
+            subprocess.Popen(
+                [ns, title[:100], body[:240]],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def invoke_codex_queue(thread_id: str, message: str, timeout: float = 45.0) -> dict:

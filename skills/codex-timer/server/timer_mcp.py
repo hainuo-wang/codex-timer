@@ -27,8 +27,16 @@ sys.stdout = sys.stderr
 import timer_core as core  # noqa: E402
 
 SERVER_NAME = "codex-timer"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 SUPPORTED_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+SERVER_INSTRUCTIONS = (
+    "codex-timer provides non-blocking one-shot timers and cron wakeups for Codex. "
+    "Whenever you need to wait for a training run, evaluation, build, CI, or periodic check, "
+    "ALWAYS call `schedule` and immediately end your turn (zero token burn while waiting). "
+    "Never use `clock.sleep` or shell `sleep` as a timer. "
+    "When woken by a `[Timer Fired | id=...]` message that asks to call `schedule_claim`, "
+    "call `schedule_claim(job_id=...)` first to retrieve the full task instructions."
+)
 
 
 def _summarize_job(job: dict, now: float) -> dict:
@@ -103,7 +111,8 @@ def tool_schedule(args: dict) -> dict:
         duration_seconds = int(dur)
         if duration_seconds < 1 or duration_seconds > 30 * 86400:
             raise ValueError("'duration_seconds' must be between 1 and 2592000 (30 days)")
-        timer_condition = str(args.get("timer_condition") or "never").strip() or "never"
+        timer_condition = str(args.get("timer_condition") or "any").strip() or "any"
+        inline_prompt = bool(args.get("inline_prompt", False))
         next_fire = now + duration_seconds
         job = {
             "id": job_id,
@@ -115,6 +124,7 @@ def tool_schedule(args: dict) -> dict:
             "baseline_last_task_started_ts": baseline_ts,
             "baseline_turn_id": baseline_turn_id,
             "prompt": prompt,
+            "inline_prompt": inline_prompt,
             "duration_seconds": duration_seconds,
             "timer_condition": timer_condition,
             "is_daemon": False,
@@ -131,6 +141,7 @@ def tool_schedule(args: dict) -> dict:
         spec = core.parse_cron(cron_str)  # validate syntax upfront
         exact_timing = bool(args.get("exact_timing", False))
         is_daemon = bool(args.get("is_daemon", False))
+        inline_prompt = bool(args.get("inline_prompt", False))
         max_it = args.get("max_iterations")
         if max_it is not None:
             if isinstance(max_it, bool) or int(max_it) < 1:
@@ -152,6 +163,7 @@ def tool_schedule(args: dict) -> dict:
             "baseline_last_task_started_ts": baseline_ts,
             "baseline_turn_id": baseline_turn_id,
             "prompt": prompt,
+            "inline_prompt": inline_prompt,
             "cron_expression": spec["expression"],
             "exact_timing": exact_timing,
             "is_daemon": is_daemon,
@@ -273,16 +285,44 @@ def tool_schedule_status(args: dict) -> dict:
     raise KeyError(f"Job not found: {job_id}")
 
 
+def tool_schedule_claim(args: dict) -> dict:
+    """Return full prompt and metadata for a fired timer/cron so chat bubbles stay compact."""
+    job_id = str(args.get("job_id") or "").strip()
+    if not job_id:
+        raise ValueError("'job_id' is required")
+    now = time.time()
+    claimed_job = None
+    with core.locked_store() as store:
+        for j in store.get("jobs") or []:
+            if j["id"] == job_id:
+                j["claimed_at"] = core.now_iso(now)
+                j["updated_at_epoch"] = now
+                claimed_job = json.loads(json.dumps(j))
+                break
+    if claimed_job is None:
+        raise KeyError(f"Job not found: {job_id}")
+    return {
+        "ok": True,
+        "job_id": claimed_job["id"],
+        "kind": claimed_job["kind"],
+        "status": claimed_job["status"],
+        "scheduled_at": claimed_job.get("created_at"),
+        "last_fired_at": claimed_job.get("last_fired_at"),
+        "fire_count": claimed_job.get("fire_count", 0),
+        "prompt": claimed_job["prompt"],
+    }
+
+
 TOOLS = [
     {
         "name": "schedule",
         "description": (
             "Schedule a non-blocking one-shot timer (duration_seconds) or recurring 5-field cron job "
             "(cron_expression) that automatically wakes this Codex conversation with `prompt` when it fires. "
-            "Returns immediately so you can end your turn with zero token burn — never use shell sleep as a timer. "
-            "Set timer_condition='any' to cancel early if a new user message or turn arrives before expiration. "
-            "Set replace_existing=true to cancel any earlier non-daemon timer on this thread atomically. "
-            "Use schedule_list and schedule_cancel to inspect or cancel active schedules."
+            "Returns immediately so you can end your turn with zero token burn — never use clock.sleep or shell sleep as a timer. "
+            "One-shot timers default to timer_condition='any' (auto-cancels if the user sends a new message early; pass 'never' to fire regardless). "
+            "Long or multiline prompts automatically send a compact 1-line wakeup bubble referencing schedule_claim(job_id) to keep chat clean. "
+            "Set replace_existing=true to cancel any earlier non-daemon timer on this thread atomically."
         ),
         "inputSchema": {
             "type": "object",
@@ -313,7 +353,11 @@ TOOLS = [
                 },
                 "timer_condition": {
                     "type": "string",
-                    "description": "Timer only. 'never' (default), 'any' (cancel early if a new turn/message arrives), or a sender_id.",
+                    "description": "Timer only. 'any' (default: cancel early if a new user turn arrives), 'never' (fire regardless), or a sender_id.",
+                },
+                "inline_prompt": {
+                    "type": "boolean",
+                    "description": "Force embedding full prompt text in the wakeup message instead of compact 1-line schedule_claim cue (default false).",
                 },
                 "replace_existing": {
                     "type": "boolean",
@@ -407,6 +451,26 @@ TOOLS = [
             "openWorldHint": False,
         },
     },
+    {
+        "name": "schedule_claim",
+        "description": "Retrieve the full stored prompt instructions for a fired timer or cron job when woken by a compact wakeup message.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "description": "ID of the fired timer or cron job.",
+                },
+            },
+            "required": ["job_id"],
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
 ]
 
 TOOL_HANDLERS = {
@@ -414,6 +478,7 @@ TOOL_HANDLERS = {
     "schedule_list": tool_schedule_list,
     "schedule_cancel": tool_schedule_cancel,
     "schedule_status": tool_schedule_status,
+    "schedule_claim": tool_schedule_claim,
 }
 
 
@@ -483,6 +548,7 @@ def dispatch(msg: dict) -> None:
                 "protocolVersion": version,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+                "instructions": SERVER_INSTRUCTIONS,
             },
         )
         return

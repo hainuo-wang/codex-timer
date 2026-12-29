@@ -12,14 +12,16 @@ Non-blocking one-shot timers and recurring cron wakeups for **OpenAI Codex Deskt
 
 Long-running autonomous workflows (e.g., monitoring GPU training runs, harvesting evaluation metrics, launching follow-up jobs overnight) should not hold an open shell `sleep` or burn tokens busy-polling:
 
-1. **Zero-token waiting**: Call `schedule(duration_seconds=1800, prompt="...")` and immediately end the turn. Zero tokens are spent while waiting.
-2. **Automatic in-place wakeup in Codex Desktop**: A detached single-instance background daemon (`pythonw.exe` on Windows, detached session on macOS/Linux) tracks wall-clock time across hours, overnight waits, and MCP restarts, then wakes the exact same Codex thread via the official `codex queue --thread <id> --resume --message ...`.
-3. **Full Antigravity-style controls**:
-   - One-shot timers (`duration_seconds`, up to 30 days) with `replace_existing` and `timer_condition` (`"never"` / `"any"` / `<sender_id>`).
-   - Standard 5-field cron (`cron_expression`, plus `@hourly`, `@daily`, `@weekly`, `@monthly`) with `max_iterations`, `is_daemon`, and optional `exact_timing` (jittered by default to avoid load spikes).
-   - Management tools: `schedule_list`, `schedule_cancel`, and `schedule_status` (including rollout-based Desktop pickup confirmation).
-4. **Zero-hook auto thread binding**: Automatically resolves the calling Codex `thread_id` (matching active mid-turn rollout files and prompt text while ignoring subagents), so no `hooks.json` changes are required. An optional `hook_handler.py` is also included for `<sender_id>` subagent early cancellation.
-5. **Cross-platform & Windows-safe**: Invokes `@openai/codex/bin/codex.js` directly via `node` on Windows (bypassing `cmd.exe` batch quoting bugs so multiline prompts, quotes, `%`, `&`, `|`, `<`, `>`, CJK, and emojis arrive verbatim) and emits ASCII-safe JSON.
+1. **Zero-token waiting & zero-config adoption**: Call `schedule(duration_seconds=1800, prompt="...")` and immediately end the turn. Zero tokens are spent while waiting. `timer_mcp.py` returns MCP `initialize.instructions`, and `install.py` cleanly disables Codex's competing blocking `sleep_tool` (`--keep-sleep-tool` to opt out) — so every new Codex session uses `codex-timer` automatically **without editing `AGENTS.md`**.
+2. **Automatic in-place wakeup with clean chat bubbles**: A detached single-instance background daemon (`pythonw.exe` on Windows, detached session on macOS/Linux) tracks wall-clock time across hours, overnight waits, and MCP restarts, then wakes the exact same Codex thread via `codex queue --thread <id> --resume --message ...`. Short 1-line prompts inline directly; long/multiline prompts send a compact 1-line wakeup bubble (`Call schedule_claim(...)`) so your chat history stays clean.
+3. **Smart early cancellation & missed-wakeup OS alerts**:
+   - One-shot timers default to `timer_condition="any"` — if you send a new manual message on that thread before the timer expires, the stale timer cancels automatically (pass `timer_condition="never"` to fire regardless).
+   - After queuing a wakeup, the daemon monitors the thread's rollout for pickup confirmation; if Codex Desktop hasn't started the turn within 25s (e.g., stopped or unloaded thread), it fires a native OS notification (Windows Toast / macOS / Linux, disable with `CODEX_TIMER_NOTIFY=0`).
+4. **Full Antigravity-style controls**:
+   - One-shot timers (`duration_seconds`, up to 30 days) with `replace_existing` and `timer_condition` (`"any"` / `"never"` / `<sender_id>`).
+   - Standard 5-field cron (`cron_expression`, plus `@hourly`, `@daily`, `@weekly`, `@monthly`) with `max_iterations`, `is_daemon`, and optional `exact_timing` (jittered by default).
+   - Management tools: `schedule_claim`, `schedule_list`, `schedule_cancel`, and `schedule_status`.
+5. **Zero-hook auto thread binding & Windows-safe delivery**: Automatically resolves the calling Codex `thread_id` (matching active mid-turn rollout files and prompt text while ignoring subagents), invokes `@openai/codex/bin/codex.js` directly via `node` on Windows (bypassing `cmd.exe` quoting bugs), and emits ASCII-safe JSON.
 
 ---
 
@@ -75,6 +77,7 @@ In any Codex Desktop or CLI session:
 | Tool | Description |
 |---|---|
 | `schedule` | Schedule a one-shot timer (`duration_seconds`) or 5-field cron (`cron_expression`), returning immediately so the agent ends its turn. |
+| `schedule_claim` | Retrieve the full stored prompt instructions for a fired timer/cron when woken by a compact 1-line wakeup bubble. |
 | `schedule_list` | List active (or recently finished) scheduled jobs and background daemon status. |
 | `schedule_cancel` | Cancel a specific `job_id` or all non-daemon timers on the current thread (`all_for_thread=true`). |
 | `schedule_status` | Inspect full job metadata, retry logs, and whether Codex Desktop confirmed picking up the woken turn. |
