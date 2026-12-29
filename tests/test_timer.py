@@ -35,12 +35,28 @@ with open(log_file, "a", encoding="utf-8") as f:
 
 rollout = os.environ.get("MOCK_ROLLOUT", "")
 if rollout and Path(rollout).is_file():
+    msg_text = ""
+    if "--message" in args:
+        idx = args.index("--message")
+        if idx + 1 < len(args):
+            msg_text = args[idx + 1]
+    from datetime import datetime, timedelta, timezone
+    ts = (datetime.now(timezone.utc) + timedelta(seconds=2)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     with open(rollout, "a", encoding="utf-8") as rf:
         rf.write(json.dumps({
-            "timestamp": "2099-01-01T00:00:05.000Z",
+            "timestamp": ts,
             "type": "event_msg",
-            "payload": {"type": "task_started", "turn_id": "turn_mock_woken"}
+            "payload": {"type": "task_started", "turn_id": "turn_mock_woken_" + str(os.getpid())}
         }) + "\n")
+        if msg_text:
+            rf.write(json.dumps({
+                "timestamp": ts,
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {"type": "UserMessage", "content": [{"type": "text", "text": msg_text}]}
+                }
+            }, ensure_ascii=False) + "\n")
 
 print("Queued message 00000000-1111-2222-3333-444444444444 for thread test.")
 """
@@ -168,6 +184,7 @@ class CodexTimerTests(unittest.TestCase):
         env["MOCK_CODEX_LOG"] = str(self.mock_log)
         env["CODEX_TIMER_NOTIFY"] = "0"
         env["CODEX_TIMER_HUD"] = "0"
+        env["CODEX_TIMER_CANCEL_GRACE_S"] = "0.2"
         env["CODEX_TIMER_IDLE_EXIT_S"] = "2.5"
         env["CODEX_TIMER_TICK_S"] = "0.1"
         env["CODEX_TIMER_CONFIRM_S"] = "3.0"
@@ -421,6 +438,78 @@ class CodexTimerTests(unittest.TestCase):
         self.assertIsNotNone(cancelled)
         self.assertEqual(cancelled["status"], "cancelled")
         self.assertEqual(cancelled["cancel_reason"], "Cancelled from HUD")
+
+    def test_multiple_timers_same_thread_sibling_does_not_cancel_other_but_manual_user_does(self):
+        rollout = self._write_rollout(
+            "tid-multi", str(self.root), "vscode",
+            [{"timestamp": _utc_iso(-5), "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t0"}}],
+        )
+        # Schedule Timer A (1s) and Timer B (60s) on the SAME thread (both default timer_condition="any")
+        resps = self._mcp_exchange(
+            [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+                {
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "schedule", "arguments": {"duration_seconds": 1, "prompt": "Check job A", "thread_id": "tid-multi"}},
+                },
+                {
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": "schedule", "arguments": {"duration_seconds": 60, "prompt": "Check job B", "thread_id": "tid-multi"}},
+                },
+            ],
+            extra_env={"MOCK_ROLLOUT": str(rollout)},
+        )
+        id_a = json.loads(resps[1]["result"]["content"][0]["text"])["job"]["id"]
+        id_b = json.loads(resps[2]["result"]["content"][0]["text"])["job"]["id"]
+
+        # Wait for Timer A to fire AND confirm Desktop pickup (appending task_started + [Timer Fired | ...] UserMessage)
+        deadline = time.monotonic() + 8.0
+        a_done = False
+        while time.monotonic() < deadline:
+            store = core.load_store(self.timer_dir)
+            ja = next(j for j in store["jobs"] if j["id"] == id_a)
+            if ja["status"] == "fired" and ja.get("deliveries") and ja["deliveries"][-1].get("delivery_confirmed") is True:
+                a_done = True
+                break
+            time.sleep(0.15)
+        self.assertTrue(a_done, "Timer A did not fire & confirm")
+
+        # Give daemon several ticks after Timer A's wakeup turn -> Timer B MUST still be scheduled!
+        time.sleep(0.6)
+        store = core.load_store(self.timer_dir)
+        jb = next(j for j in store["jobs"] if j["id"] == id_b)
+        self.assertEqual(jb["status"], "scheduled", f"Sibling Timer A wakeup falsely cancelled Timer B: {jb}")
+
+        # Now user sends a REAL manual message -> Timer B MUST cancel early!
+        ts_manual = _utc_iso(10)
+        with open(rollout, "a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "timestamp": ts_manual,
+                "type": "event_msg",
+                "payload": {"type": "task_started", "turn_id": "turn_manual_user"},
+            }) + "\n")
+            f.write(json.dumps({
+                "timestamp": ts_manual,
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {"type": "UserMessage", "content": [{"type": "text", "text": "Stop waiting, change config"}]},
+                },
+            }) + "\n")
+
+        deadline2 = time.monotonic() + 5.0
+        b_cancelled = False
+        while time.monotonic() < deadline2:
+            jb = next(j for j in core.load_store(self.timer_dir)["jobs"] if j["id"] == id_b)
+            if jb["status"] == "cancelled_early":
+                b_cancelled = True
+                break
+            time.sleep(0.15)
+        self.assertTrue(b_cancelled, "Manual user message did not cancel Timer B early")
+
+        exit_deadline = time.monotonic() + 6.0
+        while time.monotonic() < exit_deadline and core.get_daemon_status(self.timer_dir)["running"]:
+            time.sleep(0.2)
 
 
 if __name__ == "__main__":

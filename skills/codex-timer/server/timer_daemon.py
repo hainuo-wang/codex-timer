@@ -30,6 +30,7 @@ else:
 IDLE_EXIT_SECONDS = float(os.environ.get("CODEX_TIMER_IDLE_EXIT_S", "600"))
 TICK_SECONDS = float(os.environ.get("CODEX_TIMER_TICK_S", "0.5"))
 DELIVERY_CONFIRM_WINDOW_S = float(os.environ.get("CODEX_TIMER_CONFIRM_S", "25"))
+CANCEL_GRACE_S = float(os.environ.get("CODEX_TIMER_CANCEL_GRACE_S", "2.0"))
 
 
 def log_line(timer_dir: Path, msg: str) -> None:
@@ -114,7 +115,8 @@ def check_early_cancel(timer_dir: Path, job: dict) -> str | None:
                 return f"Cancelled early by matching sender {cond}"
 
     # 2. Zero-hook rollout check for TimerCondition == "any":
-    #    detect a brand-new task_started strictly after created_at_epoch (safe even if baseline was unflushed).
+    #    detect a brand-new manual user turn strictly after created_at_epoch.
+    #    Sibling timer/cron wakeups ([Timer Fired | / [Cron Fired |) advance baseline without cancelling!
     if cond == "any" and job.get("rollout_path"):
         rpath = Path(job["rollout_path"])
         if rpath.is_file():
@@ -128,6 +130,32 @@ def check_early_cancel(timer_dir: Path, job: dict) -> str | None:
             new_ts = bool(cur_ts and (not baseline_ts or cur_ts > baseline_ts) and strictly_after_create)
             new_tid = bool(baseline_tid and cur_tid and cur_tid != baseline_tid and (cur_ts_ep is None or cur_ts_ep > created_ep + 0.5))
             if new_ts or new_tid:
+                user_text = info.get("last_user_text") or ""
+                user_ts_ep = core.parse_iso_epoch(info.get("last_user_ts") or "")
+                user_belongs_to_new_turn = bool(
+                    user_text
+                    and user_ts_ep is not None
+                    and (cur_ts_ep is None or user_ts_ep >= cur_ts_ep - 1.0)
+                    and user_ts_ep > (created_ep + 0.5)
+                )
+                if user_belongs_to_new_turn:
+                    if core.is_timer_wakeup_text(user_text):
+                        # Sibling timer/cron fired on this same thread: absorb its turn baseline and stay armed!
+                        job["baseline_last_task_started_ts"] = cur_ts
+                        if cur_tid:
+                            job["baseline_turn_id"] = cur_tid
+                        job.pop("_cancel_probe_since", None)
+                        return None
+                    return "Cancelled early: manual user turn started on thread before timer expiration"
+
+                # UserMessage line may not be flushed yet right after task_started; wait brief grace window.
+                now = time.time()
+                first_seen = float(job.get("_cancel_probe_since") or 0.0)
+                if first_seen <= 0.0:
+                    job["_cancel_probe_since"] = now
+                    return None
+                if now - first_seen < CANCEL_GRACE_S:
+                    return None
                 return "Cancelled early: new turn started on thread before timer expiration"
 
     return None

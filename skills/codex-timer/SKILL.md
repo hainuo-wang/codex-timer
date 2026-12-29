@@ -10,11 +10,13 @@ Use the `codex-timer` MCP tools (`schedule`, `schedule_claim`, `schedule_list`, 
 ## Core workflow (zero-token reactive wakeup)
 
 1. **Schedule a one-shot timer or recurring cron**:
-   - One-shot wait (training checkpoint, eval completion, CI check):
+   - Single patrol loop (replaces prior pending timer on this thread):
      `schedule(duration_seconds=<N>, prompt="<concrete next-step verification & decision instructions>", replace_existing=true)`
+   - Multiple parallel timers on the same thread (e.g. tracking two independent jobs finishing at different times):
+     omit `replace_existing` (defaults to `false`) and call `schedule(...)` once per timer. Sibling timer wakeups will **not** cancel each other.
    - Recurring check (cron):
      `schedule(cron_expression="*/15 * * * *", prompt="...", max_iterations=<optional>, is_daemon=<optional>, exact_timing=<optional>)`
-   - One-shot timers default to `timer_condition="any"` so any earlier manual user message automatically cancels the stale timer; pass `timer_condition="never"` only if the timer must fire even after user messages.
+   - One-shot timers default to `timer_condition="any"` so any earlier manual user message automatically cancels stale timers (while sibling timer wakeups keep remaining timers armed); pass `timer_condition="never"` only if a timer must fire even after manual user messages.
    - Usually **omit `thread_id`** — the server automatically binds to the active calling conversation. Pass `thread_id` only if you want to target a specific session UUID or name.
 2. **End your turn immediately**:
    - After `schedule` returns `ok: true`, output a brief status summary including one clear wakeup line (e.g. `⏱️ Timer <id> set · next wakeup ~HH:MM · goal: ...`) and **make no further tool calls**.

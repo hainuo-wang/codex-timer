@@ -332,8 +332,20 @@ def _norm_path(p: str | None) -> str:
     return s.lower() if os.name == "nt" else s
 
 
+def is_timer_wakeup_text(text: str | None) -> bool:
+    if not text:
+        return False
+    s = text.lstrip()
+    return s.startswith((
+        "[Timer Fired |",
+        "[Cron Fired |",
+        "[Scheduled Timer Fired |",
+        "[Scheduled Cron Fired |",
+    ))
+
+
 def inspect_rollout_tail(rollout_path: Path, tail_bytes: int = 262144) -> dict:
-    """Inspect a Codex rollout JSONL file: session_meta + active turn state."""
+    """Inspect a Codex rollout JSONL file: session_meta + active turn & latest user input."""
     info = {
         "thread_id": None,
         "cwd": None,
@@ -345,6 +357,8 @@ def inspect_rollout_tail(rollout_path: Path, tail_bytes: int = 262144) -> dict:
         "last_task_started_ts": "",
         "last_task_complete_ts": "",
         "last_turn_id": "",
+        "last_user_text": "",
+        "last_user_ts": "",
         "file_size": 0,
         "tail_text": "",
     }
@@ -377,7 +391,15 @@ def inspect_rollout_tail(rollout_path: Path, tail_bytes: int = 262144) -> dict:
         for line in tail.splitlines():
             if not line.startswith("{"):
                 continue
-            if '"task_started"' not in line and '"task_complete"' not in line and '"turn_context"' not in line:
+            if (
+                '"task_started"' not in line
+                and '"task_complete"' not in line
+                and '"turn_context"' not in line
+                and '"UserMessage"' not in line
+                and '"user_message"' not in line
+                and '"role":"user"' not in line
+                and '"role": "user"' not in line
+            ):
                 continue
             try:
                 obj = json.loads(line)
@@ -385,13 +407,24 @@ def inspect_rollout_tail(rollout_path: Path, tail_bytes: int = 262144) -> dict:
                 continue
             otype = obj.get("type")
             pl = obj.get("payload") or {}
+            ts = str(obj.get("timestamp") or "")
             if otype == "turn_context" and pl.get("turn_id"):
                 info["last_turn_id"] = str(pl["turn_id"])
+                continue
+            if otype == "response_item" and pl.get("role") == "user":
+                parts = [
+                    str(c.get("text") or "")
+                    for c in (pl.get("content") or [])
+                    if isinstance(c, dict) and c.get("text")
+                ]
+                txt = "".join(parts).strip()
+                if txt and not txt.startswith("<environment_context>"):
+                    info["last_user_text"] = txt
+                    info["last_user_ts"] = ts
                 continue
             if otype != "event_msg":
                 continue
             ev_t = pl.get("type")
-            ts = str(obj.get("timestamp") or "")
             if pl.get("turn_id"):
                 info["last_turn_id"] = str(pl["turn_id"])
             if ev_t == "task_started":
@@ -402,6 +435,23 @@ def inspect_rollout_tail(rollout_path: Path, tail_bytes: int = 262144) -> dict:
                 info["task_complete_count"] += 1
                 info["last_task_complete_ts"] = ts
                 last_ev = "task_complete"
+            elif ev_t == "user_message" and pl.get("message"):
+                txt = str(pl["message"]).strip()
+                if txt and not txt.startswith("<environment_context>"):
+                    info["last_user_text"] = txt
+                    info["last_user_ts"] = ts
+            elif ev_t == "item_completed":
+                item = pl.get("item") or {}
+                if item.get("type") == "UserMessage":
+                    parts = [
+                        str(c.get("text") or "")
+                        for c in (item.get("content") or [])
+                        if isinstance(c, dict) and c.get("text")
+                    ]
+                    txt = "".join(parts).strip()
+                    if txt and not txt.startswith("<environment_context>"):
+                        info["last_user_text"] = txt
+                        info["last_user_ts"] = ts
         info["in_turn"] = (last_ev == "task_started")
     except OSError:
         pass

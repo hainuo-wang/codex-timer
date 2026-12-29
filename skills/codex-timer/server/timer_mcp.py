@@ -27,7 +27,7 @@ sys.stdout = sys.stderr
 import timer_core as core  # noqa: E402
 
 SERVER_NAME = "codex-timer"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.2.1"
 SUPPORTED_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INSTRUCTIONS = (
     "codex-timer provides non-blocking one-shot timers and cron wakeups for Codex. "
@@ -326,9 +326,8 @@ TOOLS = [
             "Schedule a non-blocking one-shot timer (duration_seconds) or recurring 5-field cron job "
             "(cron_expression) that automatically wakes this Codex conversation with `prompt` when it fires. "
             "Returns immediately so you can end your turn with zero token burn — never use clock.sleep or shell sleep as a timer. "
-            "One-shot timers default to timer_condition='any' (auto-cancels if the user sends a new message early; pass 'never' to fire regardless). "
-            "Long or multiline prompts automatically send a compact 1-line wakeup bubble referencing schedule_claim(job_id) to keep chat clean. "
-            "Set replace_existing=true to cancel any earlier non-daemon timer on this thread atomically."
+            "One-shot timers default to timer_condition='any' (auto-cancels if the user sends a manual message early, while sibling timer wakeups on the same thread do NOT cancel other timers; pass 'never' to fire regardless). "
+            "Multiple concurrent timers/crons per thread are supported (leave replace_existing=false); set replace_existing=true only when replacing a single patrol loop's prior timer."
         ),
         "inputSchema": {
             "type": "object",
