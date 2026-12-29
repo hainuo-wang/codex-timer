@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+timers/
+jobs.json
+jobs.lock
+daemon.lock
+daemon.pid
+daemon.log
+events.jsonl
+active_sessions.json
+.env

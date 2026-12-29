@@ -1,0 +1,4 @@
+interface:
+  display_name: "codex-timer"
+  short_description: "Non-blocking one-shot timers and cron wakeups for Codex Desktop"
+  default_prompt: "Use $codex-timer to schedule a non-blocking timer or inspect active timers."

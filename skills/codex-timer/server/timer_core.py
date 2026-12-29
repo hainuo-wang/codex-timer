@@ -1,0 +1,724 @@
+"""Core storage, cron scheduler, rollout thread resolver, and Codex CLI bridge.
+
+Standard library only. Cross-platform (Windows / macOS / Linux).
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+DEFAULT_CODEX_HOME = Path.home() / ".codex"
+MAX_FINISHED_HISTORY = 100
+CRON_ALIASES = {
+    "@hourly": "0 * * * *",
+    "@daily": "0 0 * * *",
+    "@midnight": "0 0 * * *",
+    "@weekly": "0 0 * * 0",
+    "@monthly": "0 0 1 * *",
+}
+
+
+def get_codex_home() -> Path:
+    override = os.environ.get("CODEX_HOME", "").strip()
+    if override:
+        return Path(os.path.expandvars(override)).expanduser().resolve()
+    return DEFAULT_CODEX_HOME.resolve()
+
+
+def get_timer_dir() -> Path:
+    override = os.environ.get("CODEX_TIMER_DIR", "").strip()
+    if override:
+        return Path(os.path.expandvars(override)).expanduser().resolve()
+    return (get_codex_home() / "timers").resolve()
+
+
+def now_iso(ts: float | None = None) -> str:
+    dt = datetime.fromtimestamp(time.time() if ts is None else ts).astimezone()
+    return dt.isoformat(timespec="seconds")
+
+
+def write_atomic_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+@contextmanager
+def file_lock(lock_path: Path, timeout: float = 10.0):
+    """Cross-process advisory/mandatory file lock."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(lock_path, "a+b")
+    acquired = False
+    deadline = time.monotonic() + timeout
+    try:
+        if os.name == "nt":
+            f.seek(0, os.SEEK_END)
+            if f.tell() == 0:
+                f.write(b"0")
+                f.flush()
+            while True:
+                try:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for lock {lock_path}")
+                    time.sleep(0.02)
+        else:
+            while True:
+                try:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for lock {lock_path}")
+                    time.sleep(0.02)
+        yield
+    finally:
+        if acquired:
+            try:
+                if os.name == "nt":
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        f.close()
+
+
+def _default_store() -> dict:
+    return {"version": 1, "jobs": []}
+
+
+def load_store(timer_dir: Path | None = None) -> dict:
+    tdir = timer_dir or get_timer_dir()
+    path = tdir / "jobs.json"
+    if not path.is_file():
+        return _default_store()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("jobs"), list):
+            return data
+    except Exception:
+        pass
+    return _default_store()
+
+
+def save_store(store: dict, timer_dir: Path | None = None) -> None:
+    tdir = timer_dir or get_timer_dir()
+    jobs = store.get("jobs") or []
+    # Prune oldest finished jobs beyond MAX_FINISHED_HISTORY while keeping all active jobs.
+    active = [j for j in jobs if j.get("status") in ("scheduled", "firing")]
+    finished = [j for j in jobs if j.get("status") not in ("scheduled", "firing")]
+    finished.sort(key=lambda j: j.get("updated_at_epoch", j.get("created_at_epoch", 0)), reverse=True)
+    store["jobs"] = active + finished[:MAX_FINISHED_HISTORY]
+    payload = (json.dumps(store, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    write_atomic_bytes(tdir / "jobs.json", payload)
+
+
+@contextmanager
+def locked_store(timer_dir: Path | None = None):
+    tdir = timer_dir or get_timer_dir()
+    tdir.mkdir(parents=True, exist_ok=True)
+    with file_lock(tdir / "jobs.lock"):
+        store = load_store(tdir)
+        yield store
+        save_store(store, tdir)
+
+
+# ---------------------------------------------------------------------------
+# Standard 5-field cron parser (pure stdlib)
+# ---------------------------------------------------------------------------
+
+def _parse_cron_field(expr: str, min_val: int, max_val: int, allow_seven_as_zero: bool = False) -> tuple[set[int], bool]:
+    expr = expr.strip()
+    if not expr:
+        raise ValueError("Empty cron field")
+    is_wild = expr == "*"
+    values: set[int] = set()
+    for part in expr.split(","):
+        part = part.strip()
+        if not part:
+            raise ValueError(f"Invalid empty list item in cron field: {expr!r}")
+        step = 1
+        if "/" in part:
+            base, step_s = part.split("/", 1)
+            if not step_s.isdigit() or int(step_s) <= 0:
+                raise ValueError(f"Invalid cron step: {part!r}")
+            step = int(step_s)
+        else:
+            base = part
+
+        if base == "*":
+            lo, hi = min_val, max_val
+        elif "-" in base:
+            a_s, b_s = base.split("-", 1)
+            if not (a_s.isdigit() and b_s.isdigit()):
+                raise ValueError(f"Invalid cron range: {part!r}")
+            lo, hi = int(a_s), int(b_s)
+            if allow_seven_as_zero and hi == 7 and lo <= 7:
+                # Handle e.g. 5-7 -> {5, 6, 0}
+                for v in range(lo, 7, step):
+                    if v < min_val or v > max_val:
+                        raise ValueError(f"Cron value out of range [{min_val},{max_val}]: {v}")
+                    values.add(v)
+                if (7 - lo) % step == 0:
+                    values.add(0)
+                continue
+            if lo > hi:
+                raise ValueError(f"Cron range start > end: {part!r}")
+        else:
+            if not base.isdigit():
+                raise ValueError(f"Invalid cron value: {part!r}")
+            v = int(base)
+            if allow_seven_as_zero and v == 7:
+                v = 0
+            if v < min_val or v > max_val:
+                raise ValueError(f"Cron value out of range [{min_val},{max_val}]: {v}")
+            if "/" in part:
+                lo, hi = v, max_val
+            else:
+                values.add(v)
+                continue
+
+        if allow_seven_as_zero and lo == 7:
+            lo = 0
+        if allow_seven_as_zero and hi == 7:
+            hi = 6
+        if lo < min_val or hi > max_val:
+            raise ValueError(f"Cron range out of bounds [{min_val},{max_val}]: {part!r}")
+        for v in range(lo, hi + 1, step):
+            values.add(v)
+
+    if not values:
+        raise ValueError(f"Cron field matched no values: {expr!r}")
+    return values, is_wild
+
+
+def parse_cron(expression: str) -> dict:
+    raw = expression.strip()
+    if raw.lower() in CRON_ALIASES:
+        raw = CRON_ALIASES[raw.lower()]
+    parts = raw.split()
+    if len(parts) != 5:
+        raise ValueError(f"Cron expression must have 5 fields (min hour dom month dow), got: {expression!r}")
+    mins, _ = _parse_cron_field(parts[0], 0, 59)
+    hours, _ = _parse_cron_field(parts[1], 0, 23)
+    doms, dom_wild = _parse_cron_field(parts[2], 1, 31)
+    months, _ = _parse_cron_field(parts[3], 1, 12)
+    dows, dow_wild = _parse_cron_field(parts[4], 0, 6, allow_seven_as_zero=True)
+    return {
+        "expression": raw,
+        "mins": mins,
+        "hours": hours,
+        "doms": doms,
+        "dom_wild": dom_wild,
+        "months": months,
+        "dows": dows,
+        "dow_wild": dow_wild,
+    }
+
+
+def _cron_day_matches(dt: datetime, spec: dict) -> bool:
+    # Python weekday(): Monday=0..Sunday=6 -> Cron dow: Sunday=0, Monday=1..Saturday=6
+    cron_dow = (dt.weekday() + 1) % 7
+    dom_ok = dt.day in spec["doms"]
+    dow_ok = cron_dow in spec["dows"]
+    if spec["dom_wild"] and spec["dow_wild"]:
+        return True
+    if spec["dom_wild"]:
+        return dow_ok
+    if spec["dow_wild"]:
+        return dom_ok
+    # Standard Vixie cron OR semantics when both dom and dow are restricted
+    return dom_ok or dow_ok
+
+
+def next_cron_epoch(
+    expression: str,
+    after_epoch: float | None = None,
+    *,
+    exact_timing: bool = False,
+    jitter_seed: str = "",
+) -> float:
+    """Compute the next local wall-clock epoch > after_epoch matching 5-field cron."""
+    spec = parse_cron(expression)
+    base_ts = time.time() if after_epoch is None else float(after_epoch)
+    start = datetime.fromtimestamp(base_ts).astimezone().replace(second=0, microsecond=0) + timedelta(minutes=1)
+    limit_year = start.year + 5
+    dt = start
+
+    while dt.year <= limit_year:
+        if dt.month not in spec["months"]:
+            next_month = dt.month + 1
+            next_year = dt.year + (1 if next_month > 12 else 0)
+            next_month = 1 if next_month > 12 else next_month
+            dt = dt.replace(year=next_year, month=next_month, day=1, hour=0, minute=0)
+            continue
+        if not _cron_day_matches(dt, spec):
+            dt = (dt + timedelta(days=1)).replace(hour=0, minute=0)
+            continue
+        if dt.hour not in spec["hours"]:
+            later_hours = [h for h in sorted(spec["hours"]) if h > dt.hour]
+            if later_hours:
+                dt = dt.replace(hour=later_hours[0], minute=0)
+            else:
+                dt = (dt + timedelta(days=1)).replace(hour=0, minute=0)
+            continue
+        if dt.minute not in spec["mins"]:
+            later_mins = [m for m in sorted(spec["mins"]) if m > dt.minute]
+            if later_mins:
+                dt = dt.replace(minute=later_mins[0])
+            else:
+                dt = (dt + timedelta(hours=1)).replace(minute=0)
+            continue
+        fire_ts = dt.timestamp()
+        if not exact_timing:
+            # Deterministic light jitter (0..25s) to avoid load spikes while staying predictable.
+            h = hashlib.sha256(f"{jitter_seed}:{int(fire_ts)}".encode("utf-8")).digest()
+            jitter = int.from_bytes(h[:2], "big") % 26
+            fire_ts += jitter
+        return fire_ts
+
+    raise ValueError(f"Cron expression {expression!r} has no firing time within 5 years")
+
+
+# ---------------------------------------------------------------------------
+# Rollout inspection & automatic thread_id resolution
+# ---------------------------------------------------------------------------
+
+def _norm_path(p: str | None) -> str:
+    if not p:
+        return ""
+    try:
+        s = str(Path(p).resolve())
+    except Exception:
+        s = str(p)
+    s = s.replace("\\", "/").rstrip("/")
+    return s.lower() if os.name == "nt" else s
+
+
+def inspect_rollout_tail(rollout_path: Path, tail_bytes: int = 262144) -> dict:
+    """Inspect a Codex rollout JSONL file: session_meta + active turn state."""
+    info = {
+        "thread_id": None,
+        "cwd": None,
+        "source": None,
+        "is_subagent": False,
+        "in_turn": False,
+        "task_started_count": 0,
+        "task_complete_count": 0,
+        "last_task_started_ts": "",
+        "last_task_complete_ts": "",
+        "last_turn_id": "",
+        "file_size": 0,
+        "tail_text": "",
+    }
+    try:
+        st = rollout_path.stat()
+        info["file_size"] = st.st_size
+        with open(rollout_path, "rb") as f:
+            first_line = f.readline()
+            if first_line:
+                try:
+                    meta = json.loads(first_line.decode("utf-8", errors="replace"))
+                    if meta.get("type") == "session_meta":
+                        pl = meta.get("payload") or {}
+                        info["thread_id"] = pl.get("id")
+                        info["cwd"] = pl.get("cwd")
+                        src = pl.get("source")
+                        info["source"] = src
+                        if isinstance(src, dict) and "subagent" in src:
+                            info["is_subagent"] = True
+                except Exception:
+                    pass
+            if st.st_size > tail_bytes:
+                f.seek(st.st_size - tail_bytes)
+                f.readline()  # discard partial line
+            else:
+                f.seek(0)
+            tail = f.read().decode("utf-8", errors="replace")
+        info["tail_text"] = tail
+        last_ev = None
+        for line in tail.splitlines():
+            if not line.startswith("{"):
+                continue
+            if '"task_started"' not in line and '"task_complete"' not in line and '"turn_context"' not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            otype = obj.get("type")
+            pl = obj.get("payload") or {}
+            if otype == "turn_context" and pl.get("turn_id"):
+                info["last_turn_id"] = str(pl["turn_id"])
+                continue
+            if otype != "event_msg":
+                continue
+            ev_t = pl.get("type")
+            ts = str(obj.get("timestamp") or "")
+            if pl.get("turn_id"):
+                info["last_turn_id"] = str(pl["turn_id"])
+            if ev_t == "task_started":
+                info["task_started_count"] += 1
+                info["last_task_started_ts"] = ts
+                last_ev = "task_started"
+            elif ev_t == "task_complete":
+                info["task_complete_count"] += 1
+                info["last_task_complete_ts"] = ts
+                last_ev = "task_complete"
+        info["in_turn"] = (last_ev == "task_started")
+    except OSError:
+        pass
+    return info
+
+
+def find_rollout_for_thread(thread_id: str, codex_home: Path | None = None) -> Path | None:
+    home = codex_home or get_codex_home()
+    sessions_dir = home / "sessions"
+    if not sessions_dir.is_dir():
+        return None
+    matches = sorted(
+        sessions_dir.rglob(f"*{thread_id}*.jsonl"),
+        key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+        reverse=True,
+    )
+    return matches[0] if matches else None
+
+
+def resolve_calling_thread(
+    explicit_thread_id: str | None = None,
+    *,
+    prompt_hint: str = "",
+    cwd_hint: str | None = None,
+    codex_home: Path | None = None,
+    timer_dir: Path | None = None,
+) -> tuple[str | None, Path | None, str]:
+    """Resolve the active Codex thread ID via a 4-tier waterfall."""
+    home = codex_home or get_codex_home()
+    tdir = timer_dir or get_timer_dir()
+
+    # Tier 1: Explicit parameter
+    if explicit_thread_id and explicit_thread_id.strip():
+        tid = explicit_thread_id.strip()
+        return tid, find_rollout_for_thread(tid, home), "explicit"
+
+    # Tier 2: Environment variable (if injected by host)
+    for var in ("CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+        val = os.environ.get(var, "").strip()
+        if val:
+            return val, find_rollout_for_thread(val, home), f"env:{var}"
+
+    # Tier 3: Rollout file live inspection (zero-hook, concurrency-safe)
+    sessions_dir = home / "sessions"
+    norm_cwd = _norm_path(cwd_hint or os.getcwd())
+    prompt_needle = ""
+    if prompt_hint:
+        # Match JSON-escaped first 40 chars of prompt inside flushed function_call
+        escaped = json.dumps(prompt_hint[:40], ensure_ascii=False)[1:-1]
+        if len(escaped) >= 8:
+            prompt_needle = escaped
+
+    candidates: list[dict] = []
+    if sessions_dir.is_dir():
+        now = time.time()
+        all_files: list[tuple[float, Path]] = []
+        for p in sessions_dir.rglob("*.jsonl"):
+            try:
+                mt = p.stat().st_mtime
+            except OSError:
+                continue
+            if now - mt <= 86400:  # last 24h
+                all_files.append((mt, p))
+        all_files.sort(key=lambda item: item[0], reverse=True)
+        for mt, p in all_files[:25]:
+            info = inspect_rollout_tail(p)
+            if not info["thread_id"] or info["is_subagent"]:
+                continue
+            p_match = bool(prompt_needle and prompt_needle in info["tail_text"])
+            c_match = bool(norm_cwd and _norm_path(info["cwd"]) == norm_cwd)
+            is_desktop = info["source"] == "vscode"
+            candidates.append({
+                "thread_id": info["thread_id"],
+                "path": p,
+                "mtime": mt,
+                "prompt_match": p_match,
+                "in_turn": info["in_turn"],
+                "cwd_match": c_match,
+                "is_desktop": is_desktop,
+            })
+
+    if candidates:
+        # 3a: Exact prompt match in flushed tool call
+        prompt_hits = [c for c in candidates if c["prompt_match"]]
+        if prompt_hits:
+            prompt_hits.sort(key=lambda c: (c["in_turn"], c["mtime"]), reverse=True)
+            best = prompt_hits[0]
+            return best["thread_id"], best["path"], "rollout_prompt_match"
+
+        # 3b: Currently mid-turn thread (prefer matching cwd, then desktop, then newest)
+        active_hits = [c for c in candidates if c["in_turn"]]
+        if active_hits:
+            active_hits.sort(
+                key=lambda c: (c["cwd_match"], c["is_desktop"], c["mtime"]),
+                reverse=True,
+            )
+            best = active_hits[0]
+            return best["thread_id"], best["path"], "rollout_active_turn"
+
+    # Tier 3c: Optional hook state file
+    hook_state = tdir / "active_sessions.json"
+    if hook_state.is_file():
+        try:
+            hs = json.loads(hook_state.read_text(encoding="utf-8"))
+            entries = hs.get("sessions") or []
+            now = time.time()
+            fresh = [e for e in entries if now - float(e.get("ts", 0)) <= 1800 and e.get("session_id")]
+            if fresh:
+                fresh.sort(
+                    key=lambda e: (_norm_path(e.get("cwd")) == norm_cwd, float(e.get("ts", 0))),
+                    reverse=True,
+                )
+                tid = str(fresh[0]["session_id"])
+                return tid, find_rollout_for_thread(tid, home), "hook_state"
+        except Exception:
+            pass
+
+    # Tier 3d: Fallback to newest non-subagent rollout (prefer matching cwd & desktop)
+    if candidates:
+        candidates.sort(
+            key=lambda c: (c["cwd_match"], c["is_desktop"], c["mtime"]),
+            reverse=True,
+        )
+        best = candidates[0]
+        return best["thread_id"], best["path"], "rollout_recent"
+
+    return None, None, "unresolved"
+
+
+# ---------------------------------------------------------------------------
+# Codex CLI resolution (avoids Windows cmd.exe batch quoting corruption)
+# ---------------------------------------------------------------------------
+
+def resolve_codex_argv() -> list[str]:
+    """Return argv prefix to invoke Codex CLI safely without shell/cmd.exe mangling."""
+    override = os.environ.get("CODEX_TIMER_CLI", "").strip()
+    if override:
+        p = Path(override)
+        if p.suffix.lower() == ".py":
+            return [sys.executable, "-B", str(p)]
+        return [str(p)]
+
+    if os.name == "nt":
+        # Prefer running npm's codex.js directly under node.exe so cmd.exe NEVER mangles
+        # newlines, quotes, %, &, |, <, > inside --message prompts.
+        npm_dirs: list[Path] = []
+        appdata = os.environ.get("APPDATA", "")
+        if appdata:
+            npm_dirs.append(Path(appdata) / "npm")
+        cmd_which = shutil.which("codex.cmd")
+        if cmd_which:
+            npm_dirs.insert(0, Path(cmd_which).parent)
+        node_exe = shutil.which("node.exe") or shutil.which("node")
+        if node_exe:
+            for d in npm_dirs:
+                codex_js = d / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+                if codex_js.is_file():
+                    return [node_exe, str(codex_js)]
+        exe_which = shutil.which("codex.exe")
+        if exe_which:
+            return [exe_which]
+        if cmd_which:
+            return [cmd_which]
+        raise FileNotFoundError("Could not locate Codex CLI (codex.js / codex.exe / codex.cmd)")
+
+    found = shutil.which("codex")
+    if found:
+        return [found]
+    raise FileNotFoundError("Could not locate 'codex' executable in PATH")
+
+
+def format_wakeup_message(job: dict, fire_epoch: float) -> str:
+    scheduled_str = now_iso(job.get("created_at_epoch"))
+    fired_str = now_iso(fire_epoch)
+    kind = job.get("kind", "timer")
+    header = f"[Scheduled {kind.capitalize()} Fired | id={job['id']} | scheduled={scheduled_str} | fired={fired_str}]"
+    if kind == "cron":
+        cnt = int(job.get("fire_count", 0))
+        max_it = job.get("max_iterations")
+        iter_s = f"{cnt}/{max_it}" if max_it else f"#{cnt}"
+        header = (
+            f"[Scheduled Cron Fired | id={job['id']} | cron={job.get('cron_expression')} "
+            f"| iter={iter_s} | fired={fired_str}]"
+        )
+    return f"{header}\n{job['prompt']}"
+
+
+def invoke_codex_queue(thread_id: str, message: str, timeout: float = 45.0) -> dict:
+    """Deliver wakeup message into an existing Codex thread via official `codex queue --resume`."""
+    argv = resolve_codex_argv() + [
+        "queue",
+        "--thread",
+        thread_id,
+        "--resume",
+        "--message",
+        message,
+    ]
+    kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "timeout": timeout,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+    t0 = time.perf_counter()
+    proc = subprocess.run(argv, **kwargs)
+    elapsed = round(time.perf_counter() - t0, 2)
+    stdout = proc.stdout.decode("utf-8", errors="replace").strip()
+    stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+    m = re.search(r"Queued message\s+([0-9a-fA-F-]+)", stdout)
+    return {
+        "ok": proc.returncode == 0,
+        "returncode": proc.returncode,
+        "elapsed_s": elapsed,
+        "queue_message_id": m.group(1) if m else None,
+        "stdout": stdout[:1000],
+        "stderr": stderr[:1000],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Daemon lifecycle helpers
+# ---------------------------------------------------------------------------
+
+def is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        k32.GetExitCodeProcess.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return code.value == STILL_ACTIVE
+            return False
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def get_daemon_status(timer_dir: Path | None = None) -> dict:
+    tdir = timer_dir or get_timer_dir()
+    pid_file = tdir / "daemon.pid"
+    pid = None
+    if pid_file.is_file():
+        try:
+            info = json.loads(pid_file.read_text(encoding="utf-8"))
+            pid = int(info.get("pid", 0))
+        except Exception:
+            pass
+    alive = bool(pid and is_pid_alive(pid))
+    return {"running": alive, "pid": pid if alive else None, "timer_dir": str(tdir)}
+
+
+def ensure_daemon_running(timer_dir: Path | None = None, wait_s: float = 3.0) -> dict:
+    """Start detached background timer_daemon.py if not already running."""
+    tdir = timer_dir or get_timer_dir()
+    tdir.mkdir(parents=True, exist_ok=True)
+    st = get_daemon_status(tdir)
+    if st["running"]:
+        return st
+
+    daemon_script = Path(__file__).resolve().parent / "timer_daemon.py"
+    exe = sys.executable
+    if os.name == "nt":
+        pyw = Path(sys.executable).with_name("pythonw.exe")
+        if pyw.is_file():
+            exe = str(pyw)
+
+    env = os.environ.copy()
+    env["CODEX_TIMER_DIR"] = str(tdir)
+    env["CODEX_HOME"] = str(get_codex_home())
+
+    kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "env": env,
+        "cwd": str(tdir),
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+        kwargs["creationflags"] = flags
+    else:
+        kwargs["start_new_session"] = True
+
+    subprocess.Popen([exe, "-B", str(daemon_script)], **kwargs)
+
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        st = get_daemon_status(tdir)
+        if st["running"]:
+            return st
+        time.sleep(0.05)
+    return get_daemon_status(tdir)
+
+
+def make_job_id() -> str:
+    return "tmr_" + uuid.uuid4().hex[:10]

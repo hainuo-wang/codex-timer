@@ -1,0 +1,325 @@
+"""Offline cross-platform tests for codex-timer (MCP + daemon + cron + rollout + hook + installer)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SERVER_DIR = REPO_ROOT / "skills" / "codex-timer" / "server"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+
+import install as installer  # noqa: E402
+import timer_core as core  # noqa: E402
+
+
+MOCK_CLI_CODE = r"""
+import json, os, sys
+from pathlib import Path
+
+log_file = Path(os.environ["MOCK_CODEX_LOG"])
+args = sys.argv[1:]
+rec = {"args": args}
+with open(log_file, "a", encoding="utf-8") as f:
+    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+rollout = os.environ.get("MOCK_ROLLOUT", "")
+if rollout and Path(rollout).is_file():
+    with open(rollout, "a", encoding="utf-8") as rf:
+        rf.write(json.dumps({
+            "timestamp": "2099-01-01T00:00:05.000Z",
+            "type": "event_msg",
+            "payload": {"type": "task_started", "turn_id": "turn_mock_woken"}
+        }) + "\n")
+
+print("Queued message 00000000-1111-2222-3333-444444444444 for thread test.")
+"""
+
+
+class CodexTimerTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="codex-timer-test-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.codex_home = self.root / ".codex"
+        self.timer_dir = self.codex_home / "timers"
+        self.sessions_dir = self.codex_home / "sessions" / "2026" / "12" / "29"
+        self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        self.mock_cli = self.root / "mock_codex.py"
+        self.mock_cli.write_text(MOCK_CLI_CODE, encoding="utf-8")
+        self.mock_log = self.root / "mock_calls.jsonl"
+
+    def _write_rollout(self, tid: str, cwd: str, source, events: list[dict]) -> Path:
+        p = self.sessions_dir / f"rollout-2026-12-29T12-00-00-{tid}.jsonl"
+        lines = [json.dumps({"type": "session_meta", "payload": {"id": tid, "cwd": cwd, "source": source}})]
+        for ev in events:
+            lines.append(json.dumps(ev, ensure_ascii=False))
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return p
+
+    def test_cron_parsing_and_next_epoch(self):
+        base = datetime(2026, 12, 29, 10, 14, 20).astimezone().timestamp()
+        nxt_exact = core.next_cron_epoch("*/15 * * * *", after_epoch=base, exact_timing=True)
+        dt = datetime.fromtimestamp(nxt_exact).astimezone()
+        self.assertEqual((dt.hour, dt.minute, dt.second), (10, 15, 0))
+
+        nxt_jit = core.next_cron_epoch("*/15 * * * *", after_epoch=base, exact_timing=False, jitter_seed="tmr_abc")
+        self.assertGreaterEqual(nxt_jit, nxt_exact)
+        self.assertLessEqual(nxt_jit, nxt_exact + 25)
+
+        spec = core.parse_cron("0 9 * * 5-7")
+        self.assertEqual(spec["dows"], {0, 5, 6})
+        self.assertEqual(core.parse_cron("@hourly")["expression"], "0 * * * *")
+
+        for bad in ("* * *", "60 * * * *", "* 25 * * *", "*/0 * * * *"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    core.parse_cron(bad)
+
+    def test_rollout_thread_resolution_prefers_prompt_and_active_turn(self):
+        self._write_rollout(
+            "tid-idle", str(self.root), "vscode",
+            [
+                {"timestamp": "2026-12-29T10:00:00Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+                {"timestamp": "2026-12-29T10:01:00Z", "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}},
+            ],
+        )
+        self._write_rollout(
+            "tid-subagent", str(self.root), {"subagent": {"other": "helper"}},
+            [
+                {"timestamp": "2026-12-29T10:05:00Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "ts1"}},
+            ],
+        )
+        self._write_rollout(
+            "tid-active-1", str(self.root), "vscode",
+            [
+                {"timestamp": "2026-12-29T10:02:00Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "ta1"}},
+                {"timestamp": "2026-12-29T10:02:01Z", "type": "response_item", "payload": {"type": "function_call", "arguments": '{"prompt":"Check nightly build status"}'}},
+            ],
+        )
+        self._write_rollout(
+            "tid-active-2", str(self.root), "vscode",
+            [
+                {"timestamp": "2026-12-29T10:03:00Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "ta2"}},
+                {"timestamp": "2026-12-29T10:03:01Z", "type": "response_item", "payload": {"type": "function_call", "arguments": '{"prompt":"Check integration test report"}'}},
+            ],
+        )
+
+        tid1, _, via1 = core.resolve_calling_thread(
+            prompt_hint="Check nightly build status",
+            cwd_hint=str(self.root),
+            codex_home=self.codex_home,
+            timer_dir=self.timer_dir,
+        )
+        self.assertEqual(tid1, "tid-active-1")
+        self.assertEqual(via1, "rollout_prompt_match")
+
+        tid2, _, via2 = core.resolve_calling_thread(
+            prompt_hint="Check integration test report",
+            cwd_hint=str(self.root),
+            codex_home=self.codex_home,
+            timer_dir=self.timer_dir,
+        )
+        self.assertEqual(tid2, "tid-active-2")
+        self.assertEqual(via2, "rollout_prompt_match")
+
+    def _mcp_exchange(self, requests: list[dict], extra_env: dict[str, str] | None = None) -> list[dict]:
+        env = os.environ.copy()
+        env["CODEX_HOME"] = str(self.codex_home)
+        env["CODEX_TIMER_DIR"] = str(self.timer_dir)
+        env["CODEX_TIMER_CLI"] = str(self.mock_cli)
+        env["MOCK_CODEX_LOG"] = str(self.mock_log)
+        env["CODEX_TIMER_IDLE_EXIT_S"] = "2.5"
+        env["CODEX_TIMER_TICK_S"] = "0.1"
+        env["CODEX_TIMER_CONFIRM_S"] = "3.0"
+        if extra_env:
+            env.update(extra_env)
+        stdin_blob = "\n".join(json.dumps(r) for r in requests) + "\n"
+        p = subprocess.run(
+            [sys.executable, "-B", str(SERVER_DIR / "timer_mcp.py")],
+            input=stdin_blob.encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=30,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", "replace"))
+        return [json.loads(ln) for ln in p.stdout.decode("utf-8").splitlines() if ln.strip()]
+
+    def test_mcp_e2e_fire_replace_and_multiline_special_chars(self):
+        rollout = self._write_rollout(
+            "tid-live-1", str(self.root), "vscode",
+            [{"timestamp": "2026-12-29T10:00:00Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}],
+        )
+        tricky_prompt = 'Check build & 100% | grep "OK" > /tmp/a\n第二行: step 2+3 🔥'
+
+        resps = self._mcp_exchange(
+            [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                {
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": "schedule", "arguments": {"duration_seconds": 60, "prompt": "Old timer", "thread_id": "tid-live-1"}},
+                },
+                {
+                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {
+                        "name": "schedule",
+                        "arguments": {
+                            "duration_seconds": 1,
+                            "prompt": tricky_prompt,
+                            "thread_id": "tid-live-1",
+                            "replace_existing": True,
+                        },
+                    },
+                },
+            ],
+            extra_env={"MOCK_ROLLOUT": str(rollout), "PYTHONIOENCODING": "cp1252"},
+        )
+        by_id = {r["id"]: r["result"] for r in resps}
+        tool_names = {t["name"] for t in by_id[2]["tools"]}
+        self.assertEqual(tool_names, {"schedule", "schedule_list", "schedule_cancel", "schedule_status"})
+
+        old_job_id = json.loads(by_id[3]["content"][0]["text"])["job"]["id"]
+        new_res = json.loads(by_id[4]["content"][0]["text"])
+        new_job_id = new_res["job"]["id"]
+        self.assertIn(old_job_id, new_res["replaced_job_ids"])
+
+        deadline = time.monotonic() + 8.0
+        final_job = None
+        while time.monotonic() < deadline:
+            store = core.load_store(self.timer_dir)
+            for j in store["jobs"]:
+                if j["id"] == new_job_id and j["status"] == "fired" and j.get("deliveries") and j["deliveries"][-1]["delivery_confirmed"] is True:
+                    final_job = j
+                    break
+            if final_job:
+                break
+            time.sleep(0.2)
+
+        self.assertIsNotNone(final_job, f"Daemon did not fire & confirm job {new_job_id}")
+        self.assertTrue(self.mock_log.is_file())
+        calls = [json.loads(ln) for ln in self.mock_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(calls), 1)
+        args = calls[0]["args"]
+        self.assertEqual(args[:4], ["queue", "--thread", "tid-live-1", "--resume"])
+        self.assertEqual(args[4], "--message")
+        self.assertIn(tricky_prompt, args[5])
+        self.assertIn(new_job_id, args[5])
+
+        exit_deadline = time.monotonic() + 6.0
+        while time.monotonic() < exit_deadline and core.get_daemon_status(self.timer_dir)["running"]:
+            time.sleep(0.2)
+
+    def test_timer_condition_any_cancels_early_on_new_turn(self):
+        rollout = self._write_rollout(
+            "tid-early", str(self.root), "vscode",
+            [{"timestamp": "2026-12-29T10:00:00Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}],
+        )
+        resps = self._mcp_exchange(
+            [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+                {
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {
+                        "name": "schedule",
+                        "arguments": {
+                            "duration_seconds": 30,
+                            "prompt": "Should cancel early",
+                            "timer_condition": "any",
+                            "thread_id": "tid-early",
+                        },
+                    },
+                },
+            ],
+        )
+        job_id = json.loads(resps[1]["result"]["content"][0]["text"])["job"]["id"]
+        time.sleep(0.3)
+        with open(rollout, "a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "timestamp": "2026-12-29T10:00:05Z",
+                "type": "event_msg",
+                "payload": {"type": "task_started", "turn_id": "t2"},
+            }) + "\n")
+
+        deadline = time.monotonic() + 5.0
+        cancelled = False
+        while time.monotonic() < deadline:
+            store = core.load_store(self.timer_dir)
+            for j in store["jobs"]:
+                if j["id"] == job_id and j["status"] == "cancelled_early":
+                    cancelled = True
+                    break
+            if cancelled:
+                break
+            time.sleep(0.15)
+        self.assertTrue(cancelled, "TimerCondition='any' did not cancel early when new turn started")
+        self.assertFalse(self.mock_log.exists(), "Cancelled timer must not invoke codex queue")
+
+        exit_deadline = time.monotonic() + 6.0
+        while time.monotonic() < exit_deadline and core.get_daemon_status(self.timer_dir)["running"]:
+            time.sleep(0.2)
+
+    def test_hook_handler_records_session_and_subagent_event(self):
+        env = os.environ.copy()
+        env["CODEX_HOME"] = str(self.codex_home)
+        env["CODEX_TIMER_DIR"] = str(self.timer_dir)
+        payload = {
+            "hook_event_name": "SubagentStop",
+            "session_id": "tid-hook-1",
+            "subagent_id": "worker-9",
+            "cwd": str(self.root),
+        }
+        p = subprocess.run(
+            [sys.executable, "-B", str(SERVER_DIR / "hook_handler.py")],
+            input=json.dumps(payload).encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(p.returncode, 0)
+        state = json.loads((self.timer_dir / "active_sessions.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["sessions"][-1]["session_id"], "tid-hook-1")
+        events = [json.loads(ln) for ln in (self.timer_dir / "events.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(events[-1]["sender_id"], "worker-9")
+
+    def test_installer_install_idempotent_and_uninstall(self):
+        fake_home = self.root / "fake_codex_home"
+        fake_home.mkdir()
+        cfg = fake_home / "config.toml"
+        cfg.write_text('model = "gpt-example"\n\n[mcp_servers.other]\ncommand = "echo"\n', encoding="utf-8")
+
+        # Dry run touches nothing
+        installer.install(fake_home, sys.executable, dry_run=True)
+        self.assertFalse((fake_home / "skills" / "codex-timer").exists())
+        self.assertNotIn("codex-timer", cfg.read_text(encoding="utf-8"))
+
+        # Install twice -> idempotent, preserves other sections
+        installer.install(fake_home, sys.executable, dry_run=False)
+        installer.install(fake_home, sys.executable, dry_run=False)
+        self.assertTrue((fake_home / "skills" / "codex-timer" / "server" / "timer_mcp.py").is_file())
+        txt = cfg.read_text(encoding="utf-8")
+        self.assertEqual(txt.count("[mcp_servers.codex-timer]"), 1)
+        self.assertIn("[mcp_servers.other]", txt)
+
+        # Uninstall removes only codex-timer
+        installer.uninstall(fake_home, dry_run=False)
+        self.assertFalse((fake_home / "skills" / "codex-timer").exists())
+        txt2 = cfg.read_text(encoding="utf-8")
+        self.assertNotIn("[mcp_servers.codex-timer]", txt2)
+        self.assertIn("[mcp_servers.other]", txt2)
+
+
+if __name__ == "__main__":
+    unittest.main()

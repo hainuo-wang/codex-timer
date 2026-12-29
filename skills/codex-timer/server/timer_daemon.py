@@ -1,0 +1,314 @@
+"""Detached persistent scheduler daemon for codex-timer.
+
+Runs as a single background instance per CODEX_TIMER_DIR (pythonw.exe on Windows).
+Monitors persisted timers/crons using wall-clock time (resilient across PC sleep),
+evaluates early-cancellation TimerConditions, and delivers wakeup prompts via
+official `codex queue --thread <id> --resume --message <prompt>`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import timer_core as core  # noqa: E402
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+IDLE_EXIT_SECONDS = float(os.environ.get("CODEX_TIMER_IDLE_EXIT_S", "600"))
+TICK_SECONDS = float(os.environ.get("CODEX_TIMER_TICK_S", "0.5"))
+DELIVERY_CONFIRM_WINDOW_S = float(os.environ.get("CODEX_TIMER_CONFIRM_S", "25"))
+
+
+def log_line(timer_dir: Path, msg: str) -> None:
+    try:
+        log_path = timer_dir / "daemon.log"
+        # Simple size cap at ~2 MB
+        if log_path.is_file() and log_path.stat().st_size > 2 * 1024 * 1024:
+            old = log_path.read_bytes()[-512 * 1024 :]
+            log_path.write_bytes(old)
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(f"[{core.now_iso()}] {msg}\n")
+    except OSError:
+        pass
+
+
+def acquire_singleton(timer_dir: Path):
+    """Hold an OS lock on daemon.lock for the lifetime of the daemon."""
+    timer_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = timer_dir / "daemon.lock"
+    f = open(lock_path, "a+b")
+    try:
+        if os.name == "nt":
+            f.seek(0, os.SEEK_END)
+            if f.tell() == 0:
+                f.write(b"0")
+                f.flush()
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    core.write_atomic_bytes(
+        timer_dir / "daemon.pid",
+        json.dumps({"pid": os.getpid(), "started_at": core.now_iso()}, ensure_ascii=True).encode("utf-8"),
+    )
+    return f
+
+
+def read_hook_events_since(timer_dir: Path, since_epoch: float) -> list[dict]:
+    events_path = timer_dir / "events.jsonl"
+    if not events_path.is_file():
+        return []
+    out: list[dict] = []
+    try:
+        for line in events_path.read_text(encoding="utf-8", errors="replace").splitlines()[-200:]:
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            if float(ev.get("ts", 0)) > since_epoch:
+                out.append(ev)
+    except OSError:
+        pass
+    return out
+
+
+def check_early_cancel(timer_dir: Path, job: dict) -> str | None:
+    """Return cancellation reason if TimerCondition was triggered early, else None."""
+    if job.get("kind") != "timer":
+        return None
+    cond = (job.get("timer_condition") or "never").strip()
+    if not cond or cond == "never":
+        return None
+
+    created_ep = float(job.get("created_at_epoch", 0))
+    tid = job.get("thread_id")
+
+    # 1. Check optional hook events (UserPromptSubmit / SubagentStop)
+    for ev in read_hook_events_since(timer_dir, created_ep):
+        ev_sid = ev.get("session_id")
+        ev_name = ev.get("hook_event_name") or ""
+        sender = str(ev.get("sender_id") or ev.get("agent_id") or ev.get("subagent_id") or "")
+        if cond == "any":
+            if ev_sid == tid and ev_name in ("UserPromptSubmit", "SubagentStop"):
+                return f"Cancelled early by {ev_name} hook event"
+        else:
+            if sender == cond or (ev_sid == cond and ev_name in ("SubagentStop", "Stop")):
+                return f"Cancelled early by matching sender {cond}"
+
+    # 2. Zero-hook rollout check for TimerCondition == "any":
+    #    detect a brand-new task_started (by monotonic timestamp or turn_id) after scheduling.
+    if cond == "any" and job.get("rollout_path"):
+        rpath = Path(job["rollout_path"])
+        if rpath.is_file():
+            baseline_ts = str(job.get("baseline_last_task_started_ts") or "")
+            baseline_tid = str(job.get("baseline_turn_id") or "")
+            info = core.inspect_rollout_tail(rpath)
+            cur_ts = info.get("last_task_started_ts") or ""
+            cur_tid = info.get("last_turn_id") or ""
+            if (cur_ts and cur_ts > baseline_ts) or (baseline_tid and cur_tid and cur_tid != baseline_tid):
+                return "Cancelled early: new turn started on thread before timer expiration"
+
+    return None
+
+
+def _deliver_job_worker(timer_dir: Path, job_snapshot: dict, fire_epoch: float) -> None:
+    job_id = job_snapshot["id"]
+    thread_id = job_snapshot["thread_id"]
+    rollout_path = Path(job_snapshot["rollout_path"]) if job_snapshot.get("rollout_path") else None
+    size_before = rollout_path.stat().st_size if (rollout_path and rollout_path.is_file()) else 0
+    info_before = core.inspect_rollout_tail(rollout_path) if (rollout_path and rollout_path.is_file()) else {}
+    ts_before = str(info_before.get("last_task_started_ts") or "")
+    tid_before = str(info_before.get("last_turn_id") or "")
+
+    msg = core.format_wakeup_message(job_snapshot, fire_epoch)
+    res = None
+    backoffs = (0.0, 2.0, 5.0)
+    for attempt, delay in enumerate(backoffs, 1):
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            res = core.invoke_codex_queue(thread_id, msg)
+        except Exception as exc:
+            res = {"ok": False, "returncode": -1, "stderr": f"{type(exc).__name__}: {exc}"}
+        if res.get("ok"):
+            break
+        log_line(timer_dir, f"job={job_id} attempt={attempt} queue failed: {res.get('stderr')}")
+
+    delivery_entry = {
+        "fired_at": core.now_iso(fire_epoch),
+        "fired_at_epoch": fire_epoch,
+        "ok": bool(res and res.get("ok")),
+        "returncode": res.get("returncode") if res else -1,
+        "queue_message_id": res.get("queue_message_id") if res else None,
+        "stderr": res.get("stderr", "") if res else "",
+        "delivery_confirmed": None,
+        "confirmed_delay_s": None,
+    }
+
+    # Persist immediate queue outcome
+    with core.locked_store(timer_dir) as store:
+        for j in store["jobs"]:
+            if j["id"] == job_id:
+                j.setdefault("deliveries", []).append(delivery_entry)
+                j["deliveries"] = j["deliveries"][-20:]
+                j["last_fired_at"] = delivery_entry["fired_at"]
+                j["updated_at_epoch"] = time.time()
+                if j["kind"] == "timer":
+                    j["status"] = "fired" if delivery_entry["ok"] else "failed"
+                elif not delivery_entry["ok"]:
+                    j["last_error"] = delivery_entry["stderr"]
+                if not delivery_entry["ok"]:
+                    j["last_error"] = delivery_entry["stderr"]
+                break
+
+    log_line(
+        timer_dir,
+        f"job={job_id} thread={thread_id} kind={job_snapshot['kind']} ok={delivery_entry['ok']} "
+        f"qmsg={delivery_entry['queue_message_id']}",
+    )
+
+    # Non-blocking confirmation check: observe whether Codex Desktop picked up the queued turn
+    if delivery_entry["ok"] and rollout_path and rollout_path.is_file() and DELIVERY_CONFIRM_WINDOW_S > 0:
+        t0 = time.monotonic()
+        confirmed = False
+        while time.monotonic() - t0 < DELIVERY_CONFIRM_WINDOW_S:
+            time.sleep(1.0)
+            try:
+                cur_size = rollout_path.stat().st_size
+                if cur_size > size_before:
+                    info = core.inspect_rollout_tail(rollout_path)
+                    cur_ts = str(info.get("last_task_started_ts") or "")
+                    cur_tid = str(info.get("last_turn_id") or "")
+                    if (
+                        (cur_ts and cur_ts > ts_before)
+                        or (tid_before and cur_tid and cur_tid != tid_before)
+                        or job_id in info["tail_text"]
+                    ):
+                        confirmed = True
+                        break
+            except OSError:
+                break
+        delay_s = round(time.monotonic() - t0, 1) if confirmed else None
+        with core.locked_store(timer_dir) as store:
+            for j in store["jobs"]:
+                if j["id"] == job_id and j.get("deliveries"):
+                    j["deliveries"][-1]["delivery_confirmed"] = confirmed
+                    j["deliveries"][-1]["confirmed_delay_s"] = delay_s
+                    j["updated_at_epoch"] = time.time()
+                    break
+        log_line(timer_dir, f"job={job_id} desktop_pickup_confirmed={confirmed} delay_s={delay_s}")
+
+
+def run_daemon(timer_dir: Path) -> int:
+    lock_handle = acquire_singleton(timer_dir)
+    if lock_handle is None:
+        return 0  # Another daemon already owns this timer_dir
+
+    log_line(timer_dir, f"daemon started pid={os.getpid()}")
+    idle_since: float | None = None
+    in_flight: list[threading.Thread] = []
+
+    try:
+        while True:
+            in_flight = [t for t in in_flight if t.is_alive()]
+            to_fire: list[tuple[dict, float]] = []
+            has_active = False
+
+            with core.locked_store(timer_dir) as store:
+                now = time.time()
+                for job in store["jobs"]:
+                    if job.get("status") != "scheduled":
+                        continue
+
+                    # 1. Check early cancellation condition
+                    reason = check_early_cancel(timer_dir, job)
+                    if reason:
+                        job["status"] = "cancelled_early"
+                        job["cancel_reason"] = reason
+                        job["updated_at_epoch"] = now
+                        log_line(timer_dir, f"job={job['id']} {reason}")
+                        continue
+
+                    next_fire = float(job.get("next_fire_epoch", 0))
+                    if now >= next_fire:
+                        job["fire_count"] = int(job.get("fire_count", 0)) + 1
+                        job["updated_at_epoch"] = now
+                        snap = json.loads(json.dumps(job))
+                        if job["kind"] == "timer":
+                            job["status"] = "firing"
+                        else:
+                            max_it = job.get("max_iterations")
+                            if max_it is not None and job["fire_count"] >= int(max_it):
+                                job["status"] = "completed"
+                                job["next_fire_epoch"] = None
+                                job["next_fire_at"] = None
+                            else:
+                                # Compute next future cron fire (coalesces missed ticks after sleep)
+                                nxt = core.next_cron_epoch(
+                                    job["cron_expression"],
+                                    after_epoch=now,
+                                    exact_timing=bool(job.get("exact_timing", False)),
+                                    jitter_seed=job["id"],
+                                )
+                                job["next_fire_epoch"] = nxt
+                                job["next_fire_at"] = core.now_iso(nxt)
+                                has_active = True
+                        to_fire.append((snap, now))
+                    else:
+                        has_active = True
+
+            for snap, fire_ep in to_fire:
+                t = threading.Thread(
+                    target=_deliver_job_worker,
+                    args=(timer_dir, snap, fire_ep),
+                    daemon=False,
+                )
+                t.start()
+                in_flight.append(t)
+
+            if has_active or in_flight:
+                idle_since = None
+            else:
+                if idle_since is None:
+                    idle_since = time.monotonic()
+                elif time.monotonic() - idle_since >= IDLE_EXIT_SECONDS:
+                    log_line(timer_dir, f"daemon idle for {IDLE_EXIT_SECONDS}s with 0 active jobs; exiting cleanly")
+                    break
+
+            time.sleep(TICK_SECONDS)
+    finally:
+        for t in in_flight:
+            t.join(timeout=30.0)
+        try:
+            pid_file = timer_dir / "daemon.pid"
+            if pid_file.is_file():
+                pid_file.unlink()
+        except OSError:
+            pass
+        try:
+            lock_handle.close()
+        except OSError:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_daemon(core.get_timer_dir()))
