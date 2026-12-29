@@ -144,8 +144,16 @@ def check_early_cancel(timer_dir: Path, job: dict) -> str | None:
         ev_name = ev.get("hook_event_name") or ""
         sender = str(ev.get("sender_id") or ev.get("agent_id") or ev.get("subagent_id") or "")
         if cond == "any":
-            if ev_sid == tid and ev_name in ("UserPromptSubmit", "SubagentStop"):
-                return f"Cancelled early by {ev_name} hook event"
+            if ev_sid == tid and ev_name == "SubagentStop":
+                return "Cancelled early by SubagentStop hook event"
+            if ev_sid == tid and ev_name == "UserPromptSubmit":
+                if ev.get("is_timer_wakeup"):
+                    continue  # Sibling timer/cron wakeup — never cancel other pending timers!
+                # If prompt text wasn't provided in hook payload and we have rollout_path,
+                # defer to rollout check below which inspects the actual UserMessage text.
+                if not ev.get("has_prompt_text") and job.get("rollout_path"):
+                    continue
+                return "Cancelled early by UserPromptSubmit hook event"
         else:
             if sender == cond or (ev_sid == cond and ev_name in ("SubagentStop", "Stop")):
                 return f"Cancelled early by matching sender {cond}"

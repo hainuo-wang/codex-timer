@@ -648,6 +648,82 @@ class CodexTimerTests(unittest.TestCase):
         self.assertLess(events_path.stat().st_size, 256 * 1024)
         self.assertIn("newest-sid", events_path.read_text(encoding="utf-8"))
 
+    def test_multiweek_old_folder_session_and_large_tool_output_and_hook_sibling_safety(self):
+        # 1. Long multi-week session stored under an old creation-date folder, updated today
+        today = datetime.now().astimezone()
+        today_dir = self.codex_home / "sessions" / f"{today.year:04d}" / f"{today.month:02d}" / f"{today.day:02d}"
+        today_dir.mkdir(parents=True, exist_ok=True)
+        idle_today = today_dir / "rollout-today-idle.jsonl"
+        idle_today.write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": "tid-today-idle", "cwd": str(self.root), "source": "vscode"}}) + "\n"
+            + json.dumps({"timestamp": _utc_iso(-60), "type": "event_msg", "payload": {"type": "task_started", "turn_id": "td1"}}) + "\n"
+            + json.dumps({"timestamp": _utc_iso(-30), "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "td1"}}) + "\n",
+            encoding="utf-8",
+        )
+
+        old_dir = self.codex_home / "sessions" / "2026" / "10" / "26"
+        old_dir.mkdir(parents=True, exist_ok=True)
+        old_active = old_dir / "rollout-2026-10-26-tid-longrunning.jsonl"
+        # 2. Include a >300 KB tool output line after task_started to verify adaptive 2MB tail expansion
+        huge_payload = "X" * (310 * 1024)
+        old_active.write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": "tid-longrunning", "cwd": str(self.root), "source": "vscode"}}) + "\n"
+            + json.dumps({"timestamp": _utc_iso(-5), "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t_long"}}) + "\n"
+            + json.dumps({"timestamp": _utc_iso(-4), "type": "response_item", "payload": {"type": "function_call_output", "output": huge_payload}}) + "\n",
+            encoding="utf-8",
+        )
+
+        tid, path, via, _ = core.resolve_calling_thread_detailed(
+            prompt_hint="check overnight run",
+            cwd_hint=str(self.root),
+            codex_home=self.codex_home,
+            timer_dir=self.timer_dir,
+        )
+        self.assertEqual(tid, "tid-longrunning")
+        self.assertEqual(via, "rollout_active_turn")
+        self.assertEqual(path, old_active)
+
+        # 3. UserPromptSubmit hook for a sibling timer wakeup MUST NOT cancel another timer on the same thread
+        env = os.environ.copy()
+        env["CODEX_HOME"] = str(self.codex_home)
+        env["CODEX_TIMER_DIR"] = str(self.timer_dir)
+        now = time.time()
+        sibling_job = {
+            "id": "tmr_sib_b",
+            "kind": "timer",
+            "status": "scheduled",
+            "thread_id": "tid-longrunning",
+            "timer_condition": "any",
+            "created_at_epoch": now - 10,
+            "rollout_path": str(old_active),
+            "baseline_last_task_started_ts": _utc_iso(-5),
+            "baseline_turn_id": "t_long",
+        }
+        p_sib = subprocess.run(
+            [sys.executable, "-B", str(SERVER_DIR / "hook_handler.py")],
+            input=json.dumps({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "tid-longrunning",
+                "prompt": "[Timer Fired | id=tmr_sib_a | 22:55:00] Check job A",
+            }).encode("utf-8"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=15,
+        )
+        self.assertEqual(p_sib.returncode, 0)
+        self.assertIsNone(daemon_mod.check_early_cancel(self.timer_dir, sibling_job))
+
+        # Whereas a manual user prompt via hook DOES cancel cleanly
+        p_man = subprocess.run(
+            [sys.executable, "-B", str(SERVER_DIR / "hook_handler.py")],
+            input=json.dumps({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "tid-longrunning",
+                "prompt": "Cancel wait and adjust config",
+            }).encode("utf-8"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=15,
+        )
+        self.assertEqual(p_man.returncode, 0)
+        self.assertIsNotNone(daemon_mod.check_early_cancel(self.timer_dir, sibling_job))
+
     def test_hud_job_control_helpers_snooze_trigger_cancel(self):
         with core.locked_store(self.timer_dir) as store:
             now = time.time()

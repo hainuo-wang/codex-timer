@@ -350,7 +350,23 @@ def is_timer_wakeup_text(text: str | None) -> bool:
 
 
 def inspect_rollout_tail(rollout_path: Path, tail_bytes: int = 262144) -> dict:
-    """Inspect a Codex rollout JSONL file: session_meta + active turn & latest user input."""
+    """Inspect a Codex rollout JSONL file: session_meta + active turn & latest user input.
+
+    Automatically widens tail scan up to 2 MB only if a large tool output pushed
+    task_started/task_complete out of the initial 256 KB window.
+    """
+    info = _inspect_rollout_tail_once(rollout_path, tail_bytes)
+    if (
+        not info["last_task_started_ts"]
+        and not info["last_task_complete_ts"]
+        and info["file_size"] > tail_bytes
+        and tail_bytes < 2 * 1024 * 1024
+    ):
+        return _inspect_rollout_tail_once(rollout_path, 2 * 1024 * 1024)
+    return info
+
+
+def _inspect_rollout_tail_once(rollout_path: Path, tail_bytes: int) -> dict:
     info = {
         "thread_id": None,
         "cwd": None,
@@ -512,36 +528,15 @@ def resolve_calling_thread_detailed(
     if sessions_dir.is_dir():
         now = time.time()
         all_files: list[tuple[float, Path]] = []
-        # Fast path: check today/yesterday YYYY/MM/DD directories (local & UTC) before full rglob
-        recent_dirs: list[Path] = []
-        seen_dirs: set[Path] = set()
-        for dt_ref in (
-            datetime.fromtimestamp(now).astimezone(),
-            datetime.fromtimestamp(now - 86400).astimezone(),
-            datetime.fromtimestamp(now, tz=datetime.now().astimezone().tzinfo) + timedelta(days=1),
-        ):
-            d = sessions_dir / f"{dt_ref.year:04d}" / f"{dt_ref.month:02d}" / f"{dt_ref.day:02d}"
-            if d not in seen_dirs and d.is_dir():
-                seen_dirs.add(d)
-                recent_dirs.append(d)
-
-        scan_iter = (p for d in recent_dirs for p in d.glob("*.jsonl")) if recent_dirs else sessions_dir.rglob("*.jsonl")
-        for p in scan_iter:
+        # Walk all session date folders by mtime because long multi-week sessions stay
+        # in their creation-date directory (e.g. sessions/YYYY/MM/DD/) while being updated today.
+        for p in sessions_dir.rglob("*.jsonl"):
             try:
                 mt = p.stat().st_mtime
             except OSError:
                 continue
             if now - mt <= 86400:
                 all_files.append((mt, p))
-        if not all_files and recent_dirs:
-            # Fallback for non-standard/flat layouts (e.g. custom tests)
-            for p in sessions_dir.rglob("*.jsonl"):
-                try:
-                    mt = p.stat().st_mtime
-                except OSError:
-                    continue
-                if now - mt <= 86400:
-                    all_files.append((mt, p))
         all_files.sort(key=lambda item: item[0], reverse=True)
         for mt, p in all_files[:25]:
             info = inspect_rollout_tail(p)

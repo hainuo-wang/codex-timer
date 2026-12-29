@@ -27,7 +27,7 @@ sys.stdout = sys.stderr
 import timer_core as core  # noqa: E402
 
 SERVER_NAME = "codex-timer"
-SERVER_VERSION = "1.3.2"
+SERVER_VERSION = "1.3.3"
 SUPPORTED_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INSTRUCTIONS = (
     "codex-timer provides non-blocking one-shot timers and cron wakeups for Codex. "

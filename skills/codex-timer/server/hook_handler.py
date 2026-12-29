@@ -60,11 +60,14 @@ def main() -> int:
 
     if ev_name in ("UserPromptSubmit", "SubagentStop", "Stop"):
         try:
+            prompt_txt = str(payload.get("prompt") or payload.get("user_prompt") or "")
             record = {
                 "ts": now,
                 "hook_event_name": ev_name,
                 "session_id": sid,
                 "sender_id": payload.get("subagent_id") or payload.get("agent_id") or "",
+                "has_prompt_text": bool(prompt_txt),
+                "is_timer_wakeup": core.is_timer_wakeup_text(prompt_txt),
                 "cwd": cwd,
             }
             events_path = tdir / "events.jsonl"
