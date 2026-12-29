@@ -27,7 +27,7 @@ sys.stdout = sys.stderr
 import timer_core as core  # noqa: E402
 
 SERVER_NAME = "codex-timer"
-SERVER_VERSION = "1.3.3"
+SERVER_VERSION = "1.3.4"
 SUPPORTED_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INSTRUCTIONS = (
     "codex-timer provides non-blocking one-shot timers and cron wakeups for Codex. "
@@ -583,11 +583,19 @@ def dispatch(msg: dict) -> None:
     if method == "initialize":
         requested = params.get("protocolVersion")
         version = requested if requested in SUPPORTED_PROTOCOLS else "2025-03-26"
-        # Resume daemon automatically on MCP startup if persisted jobs are pending
+        # Resume daemon automatically on MCP startup if persisted/crashed jobs exist,
+        # and surface HUD if any pending/paused/alert items require attention.
         try:
             store = core.load_store()
-            if any(j.get("status") == "scheduled" for j in store.get("jobs") or []):
+            jobs = store.get("jobs") or []
+            if any(j.get("status") in ("scheduled", "firing") for j in jobs):
                 core.ensure_daemon_running(wait_s=1.0)
+            if any(
+                j.get("attention_required")
+                or j.get("status") in ("scheduled", "firing", "paused", "paused_unpicked")
+                for j in jobs
+            ):
+                core.ensure_hud_running()
         except Exception:
             pass
         send_result(

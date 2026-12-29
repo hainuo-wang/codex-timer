@@ -480,7 +480,8 @@ def run_daemon(timer_dir: Path, startup_check: bool = False) -> int:
                                 has_probe_pending = True
                             if job.get("kind") == "timer" and (job.get("timer_condition") or "never") != "never" and job.get("rollout_path"):
                                 rp = Path(job["rollout_path"])
-                                new_watched[rp] = _stat_sig(rp)
+                                cached_entry = _ROLLOUT_TAIL_CACHE.get(str(rp))
+                                new_watched[rp] = cached_entry[0] if cached_entry else _stat_sig(rp)
 
                 last_jobs_sig = _stat_sig(jobs_path)
                 last_events_sig = cur_events_sig
@@ -527,5 +528,25 @@ def run_daemon(timer_dir: Path, startup_check: bool = False) -> int:
     return 0
 
 
+def parse_cli_args(argv: list[str]) -> tuple[bool, Path | None]:
+    startup_check = False
+    codex_home: Path | None = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--startup-check":
+            startup_check = True
+        elif arg == "--codex-home" and i + 1 < len(argv):
+            codex_home = Path(argv[i + 1]).expanduser().resolve()
+            i += 1
+        elif arg.startswith("--codex-home="):
+            codex_home = Path(arg.split("=", 1)[1]).expanduser().resolve()
+        i += 1
+    return startup_check, codex_home
+
+
 if __name__ == "__main__":
-    raise SystemExit(run_daemon(core.get_timer_dir(), startup_check="--startup-check" in sys.argv[1:]))
+    _startup_check, _codex_home = parse_cli_args(sys.argv[1:])
+    if _codex_home is not None:
+        os.environ["CODEX_HOME"] = str(_codex_home)
+    raise SystemExit(run_daemon(core.get_timer_dir(), startup_check=_startup_check))

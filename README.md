@@ -111,7 +111,7 @@ In any Codex Desktop or CLI session:
 Because `codex-timer` is an external MCP plugin using only documented Codex interfaces (no patching of the closed-source Codex Desktop binary):
 
 - **Keep the thread loaded in Codex Desktop**: `codex queue` delivers into Codex's shared queue immediately, and Codex Desktop picks up queued messages within seconds for loaded threads. Completely unloaded threads (or when Codex Desktop is closed) remain safely queued until loaded or resumed by a running Codex app-server daemon.
-- **Message provenance**: Woken messages appear as queued input prefixed with `[Scheduled Timer Fired | ...]` rather than an internal host system event.
+- **Message provenance**: Woken messages appear as queued input prefixed with `[Timer Fired | ...]` / `[Cron Fired | ...]` rather than an internal host system event.
 - **Floating HUD vs. native inline widget**: Because Codex Desktop has no third-party UI slot above the composer, `codex-timer` renders its live countdown as a non-focus-stealing OS corner card (disable with `python install.py --no-hud` or `CODEX_TIMER_HUD=0`).
 - **System sleep**: Like any local timer, the machine must stay awake (e.g., enable Codex's *Prevent sleep while running* or keep plugged in) to fire on schedule; if a machine briefly sleeps past a one-shot deadline, the daemon fires promptly upon wake, and missed cron ticks coalesce cleanly without bursting duplicates.
 

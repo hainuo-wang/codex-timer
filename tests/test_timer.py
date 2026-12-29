@@ -829,6 +829,97 @@ class CodexTimerTests(unittest.TestCase):
         while time.monotonic() < exit_deadline and core.get_daemon_status(self.timer_dir)["running"]:
             time.sleep(0.2)
 
+    def test_large_output_completed_sibling_turn_and_cli_args_and_plist_xml_escape(self):
+        # 1. Sibling timer A fires, produces >300 KB tool output, AND finishes with task_complete.
+        #    inspect_rollout_tail MUST still widen to 2 MB to recover UserMessage ("[Timer Fired | ...]")
+        #    so sibling timer B is NOT falsely cancelled!
+        now = time.time()
+        rollout = self._write_rollout(
+            "tid-big-sib",
+            str(self.root),
+            "vscode",
+            [
+                {"timestamp": _utc_iso(-30), "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t0"}},
+                {"timestamp": _utc_iso(-29), "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t0"}},
+                {"timestamp": _utc_iso(-5), "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t_sib_a"}},
+                {
+                    "timestamp": _utc_iso(-5),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "item": {"type": "UserMessage", "content": [{"type": "text", "text": "[Timer Fired | id=tmr_a | 23:00:00] Check A"}]},
+                    },
+                },
+                {"timestamp": _utc_iso(-4), "type": "response_item", "payload": {"type": "function_call_output", "output": "Y" * (310 * 1024)}},
+                {"timestamp": _utc_iso(-3), "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t_sib_a"}},
+            ],
+        )
+        info = core.inspect_rollout_tail(rollout)
+        self.assertTrue(core.is_timer_wakeup_text(info["last_user_text"]))
+        self.assertEqual(info["last_turn_id"], "t_sib_a")
+
+        sibling_b = {
+            "id": "tmr_b",
+            "kind": "timer",
+            "status": "scheduled",
+            "thread_id": "tid-big-sib",
+            "timer_condition": "any",
+            "created_at_epoch": now - 20,
+            "rollout_path": str(rollout),
+            "baseline_last_task_started_ts": _utc_iso(-30),
+            "baseline_turn_id": "t0",
+        }
+        self.assertIsNone(daemon_mod.check_early_cancel(self.timer_dir, sibling_b))
+        self.assertEqual(sibling_b["baseline_turn_id"], "t_sib_a")
+
+        # 2. daemon --codex-home CLI parsing & XML-safe macOS plist & custom Windows autostart dry-run
+        sc, ch = daemon_mod.parse_cli_args(["--startup-check", "--codex-home", str(self.codex_home)])
+        self.assertTrue(sc)
+        self.assertEqual(ch, self.codex_home.resolve())
+
+        import xml.etree.ElementTree as ET
+        plist = installer.build_macos_plist("/opt/a&b/python3", Path("/tmp/a&b/timer_daemon.py"), Path("/tmp/c<d/.codex"))
+        self.assertIn("/opt/a&amp;b/python3", plist)
+        self.assertIn("c&lt;d", plist)
+        ET.fromstring(plist)  # must be valid XML
+
+        auto_dry = installer.setup_autostart(sys.executable, SERVER_DIR / "timer_daemon.py", self.codex_home, dry_run=True)
+        self.assertTrue(auto_dry["ok"])
+        if os.name == "nt":
+            self.assertIn("--codex-home", auto_dry["command"])
+
+        # 3. MCP initialize recovers a stale 'firing' job even when 0 'scheduled' jobs exist
+        with core.locked_store(self.timer_dir) as store:
+            store["jobs"].append({
+                "id": "tmr_recover_on_init",
+                "kind": "timer",
+                "status": "firing",
+                "thread_id": "tid-big-sib",
+                "rollout_path": str(rollout),
+                "prompt": "recover me",
+                "created_at_epoch": now - 120,
+                "updated_at_epoch": now - 60,
+                "next_fire_epoch": now - 60,
+                "fire_count": 1,
+                "deliveries": [{"ok": True}],
+            })
+        self._mcp_exchange(
+            [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}],
+        )
+        deadline = time.monotonic() + 8.0
+        recovered = False
+        while time.monotonic() < deadline:
+            j = next(x for x in core.load_store(self.timer_dir)["jobs"] if x["id"] == "tmr_recover_on_init")
+            if j["status"] == "fired":
+                recovered = True
+                break
+            time.sleep(0.15)
+        self.assertTrue(recovered, "MCP initialize did not trigger daemon recovery for stale firing job")
+
+        exit_deadline = time.monotonic() + 6.0
+        while time.monotonic() < exit_deadline and core.get_daemon_status(self.timer_dir)["running"]:
+            time.sleep(0.2)
+
 
 if __name__ == "__main__":
     unittest.main()

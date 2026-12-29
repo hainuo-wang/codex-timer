@@ -283,7 +283,8 @@ def next_cron_epoch(
     """Compute the next local wall-clock epoch > after_epoch matching 5-field cron."""
     spec = parse_cron(expression)
     base_ts = time.time() if after_epoch is None else float(after_epoch)
-    start = datetime.fromtimestamp(base_ts).astimezone().replace(second=0, microsecond=0) + timedelta(minutes=1)
+    # Use naive local wall-clock datetime so datetime.timestamp() applies OS DST rules for future dates.
+    start = datetime.fromtimestamp(base_ts).replace(second=0, microsecond=0) + timedelta(minutes=1)
     limit_year = start.year + 5
     dt = start
 
@@ -312,6 +313,10 @@ def next_cron_epoch(
                 dt = (dt + timedelta(hours=1)).replace(minute=0)
             continue
         fire_ts = dt.timestamp()
+        if fire_ts <= base_ts:
+            # Guard against fall-back DST repeated local hour mapping <= base_ts
+            dt = dt + timedelta(minutes=1)
+            continue
         if not exact_timing:
             # Deterministic light jitter (0..25s) to avoid load spikes while staying predictable.
             h = hashlib.sha256(f"{jitter_seed}:{int(fire_ts)}".encode("utf-8")).digest()
@@ -352,13 +357,12 @@ def is_timer_wakeup_text(text: str | None) -> bool:
 def inspect_rollout_tail(rollout_path: Path, tail_bytes: int = 262144) -> dict:
     """Inspect a Codex rollout JSONL file: session_meta + active turn & latest user input.
 
-    Automatically widens tail scan up to 2 MB only if a large tool output pushed
-    task_started/task_complete out of the initial 256 KB window.
+    Automatically widens tail scan up to 2 MB when a large tool output (>256 KB) pushed
+    task_started or UserMessage out of the initial window (even if task_complete is present).
     """
     info = _inspect_rollout_tail_once(rollout_path, tail_bytes)
     if (
-        not info["last_task_started_ts"]
-        and not info["last_task_complete_ts"]
+        (not info["last_task_started_ts"] or not info["last_user_text"])
         and info["file_size"] > tail_bytes
         and tail_bytes < 2 * 1024 * 1024
     ):
@@ -520,7 +524,8 @@ def resolve_calling_thread_detailed(
     norm_cwd = _norm_path(cwd_hint or os.getcwd())
     prompt_needle = ""
     if prompt_hint:
-        escaped = json.dumps(prompt_hint[:40], ensure_ascii=False)[1:-1]
+        first_line = next((ln.strip() for ln in prompt_hint.splitlines() if ln.strip()), "")
+        escaped = json.dumps(first_line[:40], ensure_ascii=False)[1:-1]
         if len(escaped) >= 8:
             prompt_needle = escaped
 
@@ -753,6 +758,8 @@ def send_os_notification(title: str, body: str) -> bool:
     """Best-effort non-blocking native OS notification for unconfirmed wakeups."""
     if os.environ.get("CODEX_TIMER_NOTIFY", "1").strip() in ("0", "false", "False", "no"):
         return False
+    clean_title = re.sub(r"[\r\n]+", " ", str(title)).strip()[:100]
+    clean_body = re.sub(r"[\r\n]+", " ", str(body)).strip()[:240]
     try:
         if os.name == "nt":
             # WinRT Toast notification via PowerShell (zero external dependencies)
@@ -766,8 +773,8 @@ def send_os_notification(title: str, body: str) -> bool:
                 .replace('"', "&quot;")
                 .replace("'", "&#39;")
             )
-            xml_title = esc(title[:100])
-            xml_body = esc(body[:240])
+            xml_title = esc(clean_title)
+            xml_body = esc(clean_body)
             script = (
                 "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; "
                 "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; "
@@ -789,8 +796,8 @@ def send_os_notification(title: str, body: str) -> bool:
             osa = shutil.which("osascript")
             if not osa:
                 return False
-            t_esc = title[:100].replace("\\", "\\\\").replace('"', '\\"')
-            b_esc = body[:240].replace("\\", "\\\\").replace('"', '\\"')
+            t_esc = clean_title.replace("\\", "\\\\").replace('"', '\\"')
+            b_esc = clean_body.replace("\\", "\\\\").replace('"', '\\"')
             subprocess.Popen(
                 [osa, "-e", f'display notification "{b_esc}" with title "{t_esc}"'],
                 stdin=subprocess.DEVNULL,
@@ -801,7 +808,7 @@ def send_os_notification(title: str, body: str) -> bool:
         ns = shutil.which("notify-send")
         if ns:
             subprocess.Popen(
-                [ns, title[:100], body[:240]],
+                [ns, clean_title, clean_body],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -952,7 +959,13 @@ def make_job_id() -> str:
 # Direct job control helpers (shared by MCP and desktop HUD)
 # ---------------------------------------------------------------------------
 
-def snooze_job(job_id: str, delta_seconds: int = 600, timer_dir: Path | None = None) -> dict | None:
+def snooze_job(
+    job_id: str,
+    delta_seconds: int = 600,
+    timer_dir: Path | None = None,
+    *,
+    ensure_daemon: bool = False,
+) -> dict | None:
     """Extend an active one-shot timer by delta_seconds."""
     if delta_seconds <= 0:
         raise ValueError("delta_seconds must be positive")
@@ -970,10 +983,17 @@ def snooze_job(job_id: str, delta_seconds: int = 600, timer_dir: Path | None = N
                 j["updated_at_epoch"] = now
                 updated = json.loads(json.dumps(j))
                 break
+    if updated is not None and ensure_daemon:
+        ensure_daemon_running(timer_dir)
     return updated
 
 
-def trigger_job_now(job_id: str, timer_dir: Path | None = None) -> dict | None:
+def trigger_job_now(
+    job_id: str,
+    timer_dir: Path | None = None,
+    *,
+    ensure_daemon: bool = False,
+) -> dict | None:
     """Advance an active timer/cron to fire immediately on the next daemon tick."""
     now = time.time()
     updated = None
@@ -985,6 +1005,8 @@ def trigger_job_now(job_id: str, timer_dir: Path | None = None) -> dict | None:
                 j["updated_at_epoch"] = now
                 updated = json.loads(json.dumps(j))
                 break
+    if updated is not None and ensure_daemon:
+        ensure_daemon_running(timer_dir)
     return updated
 
 

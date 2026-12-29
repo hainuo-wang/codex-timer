@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+from xml.sax.saxutils import escape as xml_escape
 
 
 REPO_ROOT = Path(__file__).resolve().parent
@@ -251,6 +252,9 @@ def remove_hooks_data(data: dict) -> tuple[dict, bool]:
 # ---------------------------------------------------------------------------
 
 def build_macos_plist(python_exe: str, daemon_script: Path, codex_home: Path) -> str:
+    py_x = xml_escape(str(python_exe))
+    sc_x = xml_escape(str(daemon_script))
+    home_x = xml_escape(str(codex_home))
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
@@ -259,14 +263,14 @@ def build_macos_plist(python_exe: str, daemon_script: Path, codex_home: Path) ->
         f"  <key>Label</key><string>{MAC_PLIST_LABEL}</string>\n"
         "  <key>ProgramArguments</key>\n"
         "  <array>\n"
-        f"    <string>{python_exe}</string>\n"
+        f"    <string>{py_x}</string>\n"
         "    <string>-B</string>\n"
-        f"    <string>{daemon_script}</string>\n"
+        f"    <string>{sc_x}</string>\n"
         "    <string>--startup-check</string>\n"
         "  </array>\n"
         "  <key>EnvironmentVariables</key>\n"
         "  <dict>\n"
-        f"    <key>CODEX_HOME</key><string>{codex_home}</string>\n"
+        f"    <key>CODEX_HOME</key><string>{home_x}</string>\n"
         "  </dict>\n"
         "  <key>RunAtLoad</key><true/>\n"
         "</dict>\n"
@@ -293,7 +297,9 @@ def setup_autostart(python_exe: str, daemon_script: Path, codex_home: Path, dry_
         import winreg
         pyw = Path(python_exe).with_name("pythonw.exe")
         exe = str(pyw) if pyw.is_file() else python_exe
-        cmd_val = f'"{exe}" -B "{daemon_script}" --startup-check'
+        default_home = (Path.home() / ".codex").resolve()
+        home_arg = f' --codex-home "{codex_home}"' if codex_home.resolve() != default_home else ""
+        cmd_val = f'"{exe}" -B "{daemon_script}" --startup-check{home_arg}'
         if dry_run:
             return {"ok": True, "platform": "windows", "registry": f"HKCU\\{WIN_RUN_KEY}", "value": WIN_RUN_VALUE, "command": cmd_val}
         try:

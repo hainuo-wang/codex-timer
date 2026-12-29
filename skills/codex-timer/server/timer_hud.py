@@ -271,6 +271,9 @@ class CodexTimerHUD:
         self._cached_alerts: list[dict] = []
         self._drag_dx = 0
         self._drag_dy = 0
+        self._drag_start_x = 0
+        self._drag_start_y = 0
+        self._dragged = False
 
         self.root = tk.Tk()
         self.root.title("codex-timer")
@@ -310,13 +313,22 @@ class CodexTimerHUD:
     def _on_drag_start(self, event) -> None:
         self._drag_dx = event.x_root - self.root.winfo_x()
         self._drag_dy = event.y_root - self.root.winfo_y()
+        self._drag_start_x = event.x_root
+        self._drag_start_y = event.y_root
+        self._dragged = False
 
     def _on_drag_move(self, event) -> None:
-        nx = event.x_root - self._drag_dx
-        ny = event.y_root - self._drag_dy
-        self.root.geometry(f"+{nx}+{ny}")
+        if not self._dragged and (abs(event.x_root - self._drag_start_x) >= 3 or abs(event.y_root - self._drag_start_y) >= 3):
+            self._dragged = True
+        if self._dragged:
+            nx = event.x_root - self._drag_dx
+            ny = event.y_root - self._drag_dy
+            self.root.geometry(f"+{nx}+{ny}")
 
     def _on_drag_end(self, _event) -> None:
+        if not self._dragged:
+            return
+        self._dragged = False
         x, y = self.root.winfo_x(), self.root.winfo_y()
         self.custom_pos = (x, y)
         self.prefs["x"] = x
@@ -373,9 +385,9 @@ class CodexTimerHUD:
         self.last_structure_sig = None
         self._refresh()
 
-    def _run_action(self, fn, *args) -> None:
+    def _run_action(self, fn, *args, **kwargs) -> None:
         try:
-            fn(*args)
+            fn(*args, **kwargs)
         except Exception:
             pass
         self._last_jobs_stat = None
@@ -516,10 +528,11 @@ class CodexTimerHUD:
         for alert_job in alerts[:MAX_VISIBLE_ALERTS]:
             self._build_alert_card(alert_job, labels.get(alert_job["id"], ""))
 
-        # 2. Active & manually paused jobs
+        # 2. Active & paused / circuit-broken jobs
         for job in active[:MAX_VISIBLE_JOBS]:
             jid = job["id"]
-            is_paused = job.get("status") == "paused"
+            status = job.get("status")
+            is_paused = status in ("paused", "paused_unpicked")
             card_border = tk.Frame(self.outer, bg=AMBER if is_paused else BORDER)
             card_border.pack(fill="x", pady=(0, 5))
             card = tk.Frame(card_border, bg=BG_CARD, padx=8, pady=6)
@@ -578,7 +591,7 @@ class CodexTimerHUD:
             fire_ep = float(job.get("next_fire_epoch") or now)
             hhmm = datetime.fromtimestamp(fire_ep).astimezone().strftime("%H:%M")
             if is_paused:
-                meta_txt = "手动暂停中"
+                meta_txt = "熔断暂停中" if status == "paused_unpicked" else "手动暂停中"
             elif job.get("kind") == "cron":
                 cnt = int(job.get("fire_count", 0))
                 max_it = job.get("max_iterations")
@@ -596,13 +609,13 @@ class CodexTimerHUD:
                 self._make_btn(btns, "恢复", GREEN, lambda i=jid: self._run_action(core.resume_job, i, self.timer_dir)).pack(side="left", padx=(0, 4))
                 self._make_btn(btns, "取消", RED, lambda i=jid: self._run_action(core.cancel_job_by_id, i, "Cancelled from HUD", self.timer_dir)).pack(side="left")
             elif job.get("kind") == "timer":
-                self._make_btn(btns, "+5m", FG_PRIMARY, lambda i=jid: self._run_action(core.snooze_job, i, 300, self.timer_dir)).pack(side="left", padx=(0, 3))
-                self._make_btn(btns, "+15m", FG_PRIMARY, lambda i=jid: self._run_action(core.snooze_job, i, 900, self.timer_dir)).pack(side="left", padx=(0, 3))
-                self._make_btn(btns, "立即", FG_PRIMARY, lambda i=jid: self._run_action(core.trigger_job_now, i, self.timer_dir)).pack(side="left", padx=(0, 3))
+                self._make_btn(btns, "+5m", FG_PRIMARY, lambda i=jid: self._run_action(core.snooze_job, i, 300, self.timer_dir, ensure_daemon=True)).pack(side="left", padx=(0, 3))
+                self._make_btn(btns, "+15m", FG_PRIMARY, lambda i=jid: self._run_action(core.snooze_job, i, 900, self.timer_dir, ensure_daemon=True)).pack(side="left", padx=(0, 3))
+                self._make_btn(btns, "立即", FG_PRIMARY, lambda i=jid: self._run_action(core.trigger_job_now, i, self.timer_dir, ensure_daemon=True)).pack(side="left", padx=(0, 3))
                 self._make_btn(btns, "取消", RED, lambda i=jid: self._run_action(core.cancel_job_by_id, i, "Cancelled from HUD", self.timer_dir)).pack(side="left")
             else:
                 self._make_btn(btns, "暂停", AMBER, lambda i=jid: self._run_action(core.pause_job, i, "Paused from HUD", self.timer_dir)).pack(side="left", padx=(0, 3))
-                self._make_btn(btns, "立即", FG_PRIMARY, lambda i=jid: self._run_action(core.trigger_job_now, i, self.timer_dir)).pack(side="left", padx=(0, 3))
+                self._make_btn(btns, "立即", FG_PRIMARY, lambda i=jid: self._run_action(core.trigger_job_now, i, self.timer_dir, ensure_daemon=True)).pack(side="left", padx=(0, 3))
                 self._make_btn(btns, "取消", RED, lambda i=jid: self._run_action(core.cancel_job_by_id, i, "Cancelled from HUD", self.timer_dir)).pack(side="left")
 
             self.job_widgets[jid] = {"clk": clk_lbl, "bar": bar, "rect": fill_rect}
@@ -641,8 +654,10 @@ class CodexTimerHUD:
                 dur = max(1.0, float(job.get("duration_seconds") or 1.0))
                 frac = min(1.0, max(0.02, 1.0 - (rem / dur)))
             else:
-                created = float(job.get("updated_at_epoch") or job.get("created_at_epoch") or now)
-                span = max(1.0, fire_ep - created)
+                delivs = job.get("deliveries") or []
+                last_fired = float(delivs[-1].get("fired_at_epoch") or 0) if delivs else 0.0
+                base_ep = last_fired if last_fired > 0 else float(job.get("created_at_epoch") or now)
+                span = max(1.0, fire_ep - base_ep)
                 frac = min(1.0, max(0.05, 1.0 - (rem / span)))
             bar.coords(w["rect"], 0, 0, int(bw * frac), 4)
 
@@ -661,7 +676,7 @@ class CodexTimerHUD:
             alerts = [j for j in all_jobs if j.get("attention_required")]
             alerts.sort(key=lambda j: float(j.get("updated_at_epoch") or 0), reverse=True)
             alert_ids = {j["id"] for j in alerts}
-            active = [j for j in all_jobs if j.get("status") in ("scheduled", "paused") and j["id"] not in alert_ids]
+            active = [j for j in all_jobs if j.get("status") in ("scheduled", "paused", "paused_unpicked") and j["id"] not in alert_ids]
             active.sort(key=lambda j: (j.get("status") != "scheduled", float(j.get("next_fire_epoch") or 0)))
             self._cached_alerts = alerts
             self._cached_active = active
