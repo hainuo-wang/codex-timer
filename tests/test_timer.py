@@ -167,6 +167,7 @@ class CodexTimerTests(unittest.TestCase):
         env["CODEX_TIMER_CLI"] = str(self.mock_cli)
         env["MOCK_CODEX_LOG"] = str(self.mock_log)
         env["CODEX_TIMER_NOTIFY"] = "0"
+        env["CODEX_TIMER_HUD"] = "0"
         env["CODEX_TIMER_IDLE_EXIT_S"] = "2.5"
         env["CODEX_TIMER_TICK_S"] = "0.1"
         env["CODEX_TIMER_CONFIRM_S"] = "3.0"
@@ -379,12 +380,47 @@ class CodexTimerTests(unittest.TestCase):
         self.assertIn("other_flag = true", txt2)
         self.assertIn("[mcp_servers.other]", txt2)
 
-        # Also test fresh config without [features]: uninstall drops the empty [features] header
+        # Also test --no-hud option writes [mcp_servers.codex-timer.env] and uninstall removes it cleanly
         cfg.write_text('model = "gpt-example"\n', encoding="utf-8")
-        installer.install(fake_home, sys.executable, dry_run=False)
-        self.assertIn("[features]", cfg.read_text(encoding="utf-8"))
+        installer.install(fake_home, sys.executable, dry_run=False, disable_hud=True)
+        txt_nohud = cfg.read_text(encoding="utf-8")
+        self.assertIn("[features]", txt_nohud)
+        self.assertIn('CODEX_TIMER_HUD = "0"', txt_nohud)
         installer.uninstall(fake_home, dry_run=False)
-        self.assertNotIn("[features]", cfg.read_text(encoding="utf-8"))
+        txt_clean = cfg.read_text(encoding="utf-8")
+        self.assertNotIn("[features]", txt_clean)
+        self.assertNotIn("CODEX_TIMER_HUD", txt_clean)
+
+    def test_hud_job_control_helpers_snooze_trigger_cancel(self):
+        with core.locked_store(self.timer_dir) as store:
+            now = time.time()
+            store["jobs"].append({
+                "id": "tmr_hud1",
+                "kind": "timer",
+                "status": "scheduled",
+                "thread_id": "tid-1",
+                "prompt": "Check logs",
+                "duration_seconds": 300,
+                "created_at_epoch": now,
+                "updated_at_epoch": now,
+                "next_fire_epoch": now + 300,
+                "next_fire_at": core.now_iso(now + 300),
+                "fire_count": 0,
+            })
+
+        snoozed = core.snooze_job("tmr_hud1", 600, self.timer_dir)
+        self.assertIsNotNone(snoozed)
+        self.assertEqual(snoozed["duration_seconds"], 900)
+        self.assertGreater(snoozed["next_fire_epoch"], time.time() + 800)
+
+        triggered = core.trigger_job_now("tmr_hud1", self.timer_dir)
+        self.assertIsNotNone(triggered)
+        self.assertLessEqual(triggered["next_fire_epoch"], time.time())
+
+        cancelled = core.cancel_job_by_id("tmr_hud1", "Cancelled from HUD", self.timer_dir)
+        self.assertIsNotNone(cancelled)
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertEqual(cancelled["cancel_reason"], "Cancelled from HUD")
 
 
 if __name__ == "__main__":

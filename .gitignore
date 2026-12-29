@@ -8,6 +8,9 @@ jobs.lock
 daemon.lock
 daemon.pid
 daemon.log
+hud.lock
+hud.pid
+ui.json
 events.jsonl
 active_sessions.json
 .env

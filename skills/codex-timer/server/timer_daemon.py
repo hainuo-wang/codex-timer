@@ -298,6 +298,8 @@ def run_daemon(timer_dir: Path) -> int:
 
             if has_active or in_flight:
                 idle_since = None
+                if has_active:
+                    core.ensure_hud_running(timer_dir)
             else:
                 if idle_since is None:
                     idle_since = time.monotonic()

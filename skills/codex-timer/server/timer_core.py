@@ -822,3 +822,127 @@ def ensure_daemon_running(timer_dir: Path | None = None, wait_s: float = 3.0) ->
 
 def make_job_id() -> str:
     return "tmr_" + uuid.uuid4().hex[:10]
+
+
+# ---------------------------------------------------------------------------
+# Direct job control helpers (shared by MCP and desktop HUD)
+# ---------------------------------------------------------------------------
+
+def snooze_job(job_id: str, delta_seconds: int = 600, timer_dir: Path | None = None) -> dict | None:
+    """Extend an active one-shot timer by delta_seconds."""
+    if delta_seconds <= 0:
+        raise ValueError("delta_seconds must be positive")
+    now = time.time()
+    updated = None
+    with locked_store(timer_dir) as store:
+        for j in store["jobs"]:
+            if j["id"] == job_id and j.get("status") == "scheduled":
+                base = max(now, float(j.get("next_fire_epoch") or now))
+                nxt = base + delta_seconds
+                j["next_fire_epoch"] = nxt
+                j["next_fire_at"] = now_iso(nxt)
+                if j.get("kind") == "timer" and j.get("duration_seconds") is not None:
+                    j["duration_seconds"] = int(j["duration_seconds"]) + int(delta_seconds)
+                j["updated_at_epoch"] = now
+                updated = json.loads(json.dumps(j))
+                break
+    return updated
+
+
+def trigger_job_now(job_id: str, timer_dir: Path | None = None) -> dict | None:
+    """Advance an active timer/cron to fire immediately on the next daemon tick."""
+    now = time.time()
+    updated = None
+    with locked_store(timer_dir) as store:
+        for j in store["jobs"]:
+            if j["id"] == job_id and j.get("status") == "scheduled":
+                j["next_fire_epoch"] = now - 0.1
+                j["next_fire_at"] = now_iso(now)
+                j["updated_at_epoch"] = now
+                updated = json.loads(json.dumps(j))
+                break
+    return updated
+
+
+def cancel_job_by_id(job_id: str, reason: str = "Cancelled", timer_dir: Path | None = None) -> dict | None:
+    """Cancel a scheduled job atomically."""
+    now = time.time()
+    updated = None
+    with locked_store(timer_dir) as store:
+        for j in store["jobs"]:
+            if j["id"] == job_id and j.get("status") == "scheduled":
+                j["status"] = "cancelled"
+                j["cancel_reason"] = reason
+                j["updated_at_epoch"] = now
+                updated = json.loads(json.dumps(j))
+                break
+    return updated
+
+
+def _has_gui_display() -> bool:
+    if os.name == "nt" or sys.platform == "darwin":
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def get_hud_status(timer_dir: Path | None = None) -> dict:
+    tdir = timer_dir or get_timer_dir()
+    pid_file = tdir / "hud.pid"
+    pid = None
+    if pid_file.is_file():
+        try:
+            pid = int(json.loads(pid_file.read_text(encoding="utf-8")).get("pid", 0))
+        except Exception:
+            pass
+    alive = bool(pid and is_pid_alive(pid))
+    return {"running": alive, "pid": pid if alive else None}
+
+
+def ensure_hud_running(timer_dir: Path | None = None) -> dict:
+    """Spawn detached desktop countdown HUD if enabled and GUI display is available."""
+    if os.environ.get("CODEX_TIMER_HUD", "1").strip() in ("0", "false", "False", "no"):
+        return {"running": False, "pid": None, "disabled": True}
+    if not _has_gui_display():
+        return {"running": False, "pid": None, "headless": True}
+
+    tdir = timer_dir or get_timer_dir()
+    st = get_hud_status(tdir)
+    if st["running"]:
+        return st
+
+    hud_script = Path(__file__).resolve().parent / "timer_hud.py"
+    if not hud_script.is_file():
+        return {"running": False, "pid": None}
+
+    exe = sys.executable
+    if os.name == "nt":
+        pyw = Path(sys.executable).with_name("pythonw.exe")
+        if pyw.is_file():
+            exe = str(pyw)
+
+    env = os.environ.copy()
+    env["CODEX_TIMER_DIR"] = str(tdir)
+    env["CODEX_HOME"] = str(get_codex_home())
+
+    kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "env": env,
+        "cwd": str(tdir),
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+    else:
+        kwargs["start_new_session"] = True
+
+    try:
+        subprocess.Popen([exe, "-B", str(hud_script)], **kwargs)
+    except OSError:
+        return {"running": False, "pid": None}
+    return get_hud_status(tdir)

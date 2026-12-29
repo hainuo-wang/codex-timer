@@ -33,14 +33,17 @@ def _toml_str(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def build_mcp_block(python_exe: str, mcp_script: Path) -> str:
-    return (
+def build_mcp_block(python_exe: str, mcp_script: Path, disable_hud: bool = False) -> str:
+    block = (
         f"{SECTION_HEADER}\n"
         f"command = {_toml_str(python_exe)}\n"
         f"args = [\"-B\", {_toml_str(str(mcp_script))}]\n"
         f"enabled = true\n"
         f"startup_timeout_sec = 30\n"
     )
+    if disable_hud:
+        block += "\n[mcp_servers.codex-timer.env]\nCODEX_TIMER_HUD = \"0\"\n"
+    return block
 
 
 def remove_mcp_block(text: str) -> tuple[str, bool]:
@@ -150,12 +153,18 @@ def remove_managed_sleep_tool(text: str) -> tuple[str, bool]:
     return res, True
 
 
-def install(codex_home: Path, python_exe: str, dry_run: bool = False, disable_sleep_tool: bool = True) -> dict:
+def install(
+    codex_home: Path,
+    python_exe: str,
+    dry_run: bool = False,
+    disable_sleep_tool: bool = True,
+    disable_hud: bool = False,
+) -> dict:
     dst_skill = codex_home / "skills" / "codex-timer"
     mcp_script = dst_skill / "server" / "timer_mcp.py"
     cfg_path = codex_home / "config.toml"
 
-    block = build_mcp_block(python_exe, mcp_script)
+    block = build_mcp_block(python_exe, mcp_script, disable_hud=disable_hud)
     old_cfg = cfg_path.read_text(encoding="utf-8") if cfg_path.is_file() else ""
     new_cfg = upsert_mcp_block(old_cfg, block)
     sleep_changed = False
@@ -217,6 +226,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--codex-home", type=Path, default=None, help="Override CODEX_HOME (default: ~/.codex)")
     parser.add_argument("--python", default=sys.executable, help="Python interpreter for timer_mcp.py")
     parser.add_argument("--keep-sleep-tool", action="store_true", help="Keep Codex's built-in sleep_tool enabled")
+    parser.add_argument("--no-hud", action="store_true", help="Disable the floating desktop countdown HUD")
     parser.add_argument("--uninstall", action="store_true", help="Remove codex-timer skill and MCP config entry")
     parser.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files")
     args = parser.parse_args(argv)
@@ -225,7 +235,13 @@ def main(argv: list[str] | None = None) -> int:
     res = (
         uninstall(home, dry_run=args.dry_run)
         if args.uninstall
-        else install(home, args.python, dry_run=args.dry_run, disable_sleep_tool=not args.keep_sleep_tool)
+        else install(
+            home,
+            args.python,
+            dry_run=args.dry_run,
+            disable_sleep_tool=not args.keep_sleep_tool,
+            disable_hud=args.no_hud,
+        )
     )
 
     if res["action"] == "install":

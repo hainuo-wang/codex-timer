@@ -17,11 +17,12 @@ Long-running autonomous workflows (e.g., monitoring GPU training runs, harvestin
 3. **Smart early cancellation & missed-wakeup OS alerts**:
    - One-shot timers default to `timer_condition="any"` — if you send a new manual message on that thread before the timer expires, the stale timer cancels automatically (pass `timer_condition="never"` to fire regardless).
    - After queuing a wakeup, the daemon monitors the thread's rollout for pickup confirmation; if Codex Desktop hasn't started the turn within 25s (e.g., stopped or unloaded thread), it fires a native OS notification (Windows Toast / macOS / Linux, disable with `CODEX_TIMER_NOTIFY=0`).
-4. **Full Antigravity-style controls**:
+4. **Floating corner countdown HUD (zero extra deps)**: Automatically appears in the bottom-right corner whenever timers are active (default expanded card showing live countdowns, progress bars, `+10m` snooze, `Fire Now`, and `Cancel`, draggable to any screen position, collapsible to a compact pill, and auto-hidden when 0 timers are active). Never steals keyboard focus and silently skips on headless servers (opt out via `python install.py --no-hud` or `CODEX_TIMER_HUD=0`).
+5. **Full Antigravity-style controls**:
    - One-shot timers (`duration_seconds`, up to 30 days) with `replace_existing` and `timer_condition` (`"any"` / `"never"` / `<sender_id>`).
    - Standard 5-field cron (`cron_expression`, plus `@hourly`, `@daily`, `@weekly`, `@monthly`) with `max_iterations`, `is_daemon`, and optional `exact_timing` (jittered by default).
    - Management tools: `schedule_claim`, `schedule_list`, `schedule_cancel`, and `schedule_status`.
-5. **Zero-hook auto thread binding & Windows-safe delivery**: Automatically resolves the calling Codex `thread_id` (matching active mid-turn rollout files and prompt text while ignoring subagents), invokes `@openai/codex/bin/codex.js` directly via `node` on Windows (bypassing `cmd.exe` quoting bugs), and emits ASCII-safe JSON.
+6. **Zero-hook auto thread binding & Windows-safe delivery**: Automatically resolves the calling Codex `thread_id` (matching active mid-turn rollout files and prompt text while ignoring subagents), invokes `@openai/codex/bin/codex.js` directly via `node` on Windows (bypassing `cmd.exe` quoting bugs), and emits ASCII-safe JSON.
 
 ---
 
@@ -101,7 +102,7 @@ Because `codex-timer` is an external MCP plugin using only documented Codex inte
 
 - **Keep the thread loaded in Codex Desktop**: `codex queue` delivers into Codex's shared queue immediately, and Codex Desktop picks up queued messages within seconds for loaded threads. Completely unloaded threads (or when Codex Desktop is closed) remain safely queued until loaded or resumed by a running Codex app-server daemon.
 - **Message provenance**: Woken messages appear as queued input prefixed with `[Scheduled Timer Fired | ...]` rather than an internal host system event.
-- **No custom Desktop UI countdown widget**: Inspect or cancel timers via `schedule_list` / `schedule_cancel` (or `~/.codex/timers/jobs.json`).
+- **Floating HUD vs. native inline widget**: Because Codex Desktop has no third-party UI slot above the composer, `codex-timer` renders its live countdown as a non-focus-stealing OS corner card (disable with `python install.py --no-hud` or `CODEX_TIMER_HUD=0`).
 - **System sleep**: Like any local timer, the machine must stay awake (e.g., enable Codex's *Prevent sleep while running* or keep plugged in) to fire on schedule; if a machine briefly sleeps past a one-shot deadline, the daemon fires promptly upon wake, and missed cron ticks coalesce cleanly without bursting duplicates.
 
 ---

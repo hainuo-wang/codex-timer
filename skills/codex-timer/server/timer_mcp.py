@@ -27,7 +27,7 @@ sys.stdout = sys.stderr
 import timer_core as core  # noqa: E402
 
 SERVER_NAME = "codex-timer"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.2.0"
 SUPPORTED_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INSTRUCTIONS = (
     "codex-timer provides non-blocking one-shot timers and cron wakeups for Codex. "
@@ -100,10 +100,13 @@ def tool_schedule(args: dict) -> dict:
 
     baseline_ts = ""
     baseline_turn_id = ""
+    project_name = ""
     if rollout_path and rollout_path.is_file():
         rinfo = core.inspect_rollout_tail(rollout_path)
         baseline_ts = str(rinfo.get("last_task_started_ts") or "")
         baseline_turn_id = str(rinfo.get("last_turn_id") or "")
+        if rinfo.get("cwd"):
+            project_name = Path(str(rinfo["cwd"])).name
 
     if dur is not None:
         if isinstance(dur, bool):
@@ -119,6 +122,7 @@ def tool_schedule(args: dict) -> dict:
             "kind": "timer",
             "status": "scheduled",
             "thread_id": thread_id,
+            "project_name": project_name,
             "thread_resolved_via": resolved_via,
             "rollout_path": str(rollout_path) if rollout_path else None,
             "baseline_last_task_started_ts": baseline_ts,
@@ -158,6 +162,7 @@ def tool_schedule(args: dict) -> dict:
             "kind": "cron",
             "status": "scheduled",
             "thread_id": thread_id,
+            "project_name": project_name,
             "thread_resolved_via": resolved_via,
             "rollout_path": str(rollout_path) if rollout_path else None,
             "baseline_last_task_started_ts": baseline_ts,
@@ -193,6 +198,7 @@ def tool_schedule(args: dict) -> dict:
         store["jobs"].append(job)
 
     daemon = core.ensure_daemon_running()
+    core.ensure_hud_running()
     return {
         "ok": True,
         "job": _summarize_job(job, now),
