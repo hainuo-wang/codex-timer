@@ -31,6 +31,8 @@ IDLE_EXIT_SECONDS = float(os.environ.get("CODEX_TIMER_IDLE_EXIT_S", "600"))
 TICK_SECONDS = float(os.environ.get("CODEX_TIMER_TICK_S", "0.5"))
 DELIVERY_CONFIRM_WINDOW_S = float(os.environ.get("CODEX_TIMER_CONFIRM_S", "25"))
 CANCEL_GRACE_S = float(os.environ.get("CODEX_TIMER_CANCEL_GRACE_S", "2.0"))
+CRON_BREAKER_THRESHOLD = int(os.environ.get("CODEX_TIMER_CRON_BREAKER", "2"))
+STALE_FIRING_RECOVERY_S = 30.0
 
 
 def log_line(timer_dir: Path, msg: str) -> None:
@@ -161,7 +163,35 @@ def check_early_cancel(timer_dir: Path, job: dict) -> str | None:
     return None
 
 
-def _deliver_job_worker(timer_dir: Path, job_snapshot: dict, fire_epoch: float) -> None:
+def recover_stale_firing_jobs(timer_dir: Path) -> int:
+    """Recover jobs left stuck in 'firing' after an unclean crash or power loss."""
+    recovered = 0
+    now = time.time()
+    with core.locked_store(timer_dir) as store:
+        for job in store["jobs"]:
+            if job.get("status") != "firing":
+                continue
+            updated = float(job.get("updated_at_epoch") or job.get("created_at_epoch") or 0)
+            if now - updated < STALE_FIRING_RECOVERY_S:
+                continue
+            deliveries = job.get("deliveries") or []
+            if deliveries and deliveries[-1].get("ok"):
+                job["status"] = "fired"
+            elif now - updated <= 86400:
+                job["status"] = "scheduled"
+                job["next_fire_epoch"] = now
+                job["next_fire_at"] = core.now_iso(now)
+            else:
+                job["status"] = "failed"
+                job["attention_required"] = True
+                job["attention_reason"] = "Daemon interrupted while firing (>24h ago)"
+            job["updated_at_epoch"] = now
+            recovered += 1
+            log_line(timer_dir, f"recovered stale firing job={job['id']} -> status={job['status']}")
+    return recovered
+
+
+def _deliver_job_worker(timer_dir: Path, job_snapshot: dict, fire_epoch: float, intended_fire_epoch: float) -> None:
     job_id = job_snapshot["id"]
     thread_id = job_snapshot["thread_id"]
     rollout_path = Path(job_snapshot["rollout_path"]) if job_snapshot.get("rollout_path") else None
@@ -169,8 +199,9 @@ def _deliver_job_worker(timer_dir: Path, job_snapshot: dict, fire_epoch: float) 
     info_before = core.inspect_rollout_tail(rollout_path) if (rollout_path and rollout_path.is_file()) else {}
     ts_before = str(info_before.get("last_task_started_ts") or "")
     tid_before = str(info_before.get("last_turn_id") or "")
+    late_by = max(0, int(round(fire_epoch - intended_fire_epoch))) if intended_fire_epoch > 0 else 0
 
-    msg = core.format_wakeup_message(job_snapshot, fire_epoch)
+    msg = core.format_wakeup_message(job_snapshot, fire_epoch, late_by_seconds=late_by)
     res = None
     backoffs = (0.0, 2.0, 5.0)
     for attempt, delay in enumerate(backoffs, 1):
@@ -185,8 +216,10 @@ def _deliver_job_worker(timer_dir: Path, job_snapshot: dict, fire_epoch: float) 
         log_line(timer_dir, f"job={job_id} attempt={attempt} queue failed: {res.get('stderr')}")
 
     delivery_entry = {
+        "scheduled_for": core.now_iso(intended_fire_epoch) if intended_fire_epoch > 0 else None,
         "fired_at": core.now_iso(fire_epoch),
         "fired_at_epoch": fire_epoch,
+        "late_by_seconds": late_by,
         "ok": bool(res and res.get("ok")),
         "returncode": res.get("returncode") if res else -1,
         "queue_message_id": res.get("queue_message_id") if res else None,
@@ -202,27 +235,39 @@ def _deliver_job_worker(timer_dir: Path, job_snapshot: dict, fire_epoch: float) 
                 j.setdefault("deliveries", []).append(delivery_entry)
                 j["deliveries"] = j["deliveries"][-20:]
                 j["last_fired_at"] = delivery_entry["fired_at"]
+                j["last_late_by_seconds"] = late_by
                 j["updated_at_epoch"] = time.time()
                 if j["kind"] == "timer":
                     j["status"] = "fired" if delivery_entry["ok"] else "failed"
-                elif not delivery_entry["ok"]:
-                    j["last_error"] = delivery_entry["stderr"]
                 if not delivery_entry["ok"]:
                     j["last_error"] = delivery_entry["stderr"]
+                    j["attention_required"] = True
+                    j["attention_reason"] = f"codex queue failed (rc={delivery_entry['returncode']})"
                 break
 
     log_line(
         timer_dir,
         f"job={job_id} thread={thread_id} kind={job_snapshot['kind']} ok={delivery_entry['ok']} "
-        f"qmsg={delivery_entry['queue_message_id']}",
+        f"late_s={late_by} qmsg={delivery_entry['queue_message_id']}",
     )
 
+    if not delivery_entry["ok"]:
+        core.send_os_notification(
+            f"codex-timer: Delivery failed ({job_id})",
+            f"Failed to queue wakeup for thread {thread_id[:8]}: {delivery_entry['stderr'][:120]}",
+        )
+        return
+
     # Non-blocking confirmation check: observe whether Codex Desktop picked up the queued turn
-    if delivery_entry["ok"] and rollout_path and rollout_path.is_file() and DELIVERY_CONFIRM_WINDOW_S > 0:
+    if rollout_path and rollout_path.is_file() and DELIVERY_CONFIRM_WINDOW_S > 0:
         t0 = time.monotonic()
         confirmed = False
+        poll_steps = (0.25, 0.5, 1.0)
+        poll_idx = 0
         while time.monotonic() - t0 < DELIVERY_CONFIRM_WINDOW_S:
-            time.sleep(1.0)
+            step = poll_steps[min(poll_idx, len(poll_steps) - 1)]
+            poll_idx += 1
+            time.sleep(step)
             try:
                 cur_size = rollout_path.stat().st_size
                 if cur_size > size_before:
@@ -239,42 +284,87 @@ def _deliver_job_worker(timer_dir: Path, job_snapshot: dict, fire_epoch: float) 
             except OSError:
                 break
         delay_s = round(time.monotonic() - t0, 1) if confirmed else None
+        breaker_tripped = False
         with core.locked_store(timer_dir) as store:
             for j in store["jobs"]:
                 if j["id"] == job_id and j.get("deliveries"):
                     j["deliveries"][-1]["delivery_confirmed"] = confirmed
                     j["deliveries"][-1]["confirmed_delay_s"] = delay_s
                     j["updated_at_epoch"] = time.time()
+                    if confirmed:
+                        j["consecutive_unconfirmed"] = 0
+                        j["attention_required"] = False
+                        j.pop("attention_reason", None)
+                    else:
+                        unconf = int(j.get("consecutive_unconfirmed", 0)) + 1
+                        j["consecutive_unconfirmed"] = unconf
+                        j["attention_required"] = True
+                        j["attention_reason"] = (
+                            f"Queued, but Codex Desktop did not start turn within {int(DELIVERY_CONFIRM_WINDOW_S)}s"
+                        )
+                        if (
+                            j.get("kind") == "cron"
+                            and j.get("status") == "scheduled"
+                            and CRON_BREAKER_THRESHOLD > 0
+                            and unconf >= CRON_BREAKER_THRESHOLD
+                        ):
+                            j["status"] = "paused_unpicked"
+                            j["attention_reason"] = (
+                                f"Auto-paused after {unconf} consecutive unpicked cron wakeups to avoid queue storm"
+                            )
+                            breaker_tripped = True
                     break
-        log_line(timer_dir, f"job={job_id} desktop_pickup_confirmed={confirmed} delay_s={delay_s}")
+        log_line(
+            timer_dir,
+            f"job={job_id} desktop_pickup_confirmed={confirmed} delay_s={delay_s} breaker_tripped={breaker_tripped}",
+        )
         if not confirmed:
             short_tid = thread_id[:8] if len(thread_id) > 8 else thread_id
             preview = core._compact_preview(str(job_snapshot.get("prompt") or ""), max_len=60)
-            notified = core.send_os_notification(
-                f"codex-timer: Wakeup pending ({job_id})",
-                f"Queued for thread {short_tid} ({preview}), but Codex Desktop has not picked it up after {int(DELIVERY_CONFIRM_WINDOW_S)}s. Open/resume the thread.",
-            )
+            if breaker_tripped:
+                title = f"codex-timer: Cron auto-paused ({job_id})"
+                body = f"Paused cron on thread {short_tid} ({preview}) after {CRON_BREAKER_THRESHOLD} unpicked wakeups. Click Resume in HUD when ready."
+            else:
+                title = f"codex-timer: Wakeup pending ({job_id})"
+                body = f"Queued for thread {short_tid} ({preview}), but Codex Desktop has not picked it up after {int(DELIVERY_CONFIRM_WINDOW_S)}s. Open/resume the thread."
+            notified = core.send_os_notification(title, body)
             log_line(timer_dir, f"job={job_id} unconfirmed_os_notification_sent={notified}")
+            core.ensure_hud_running(timer_dir)
 
 
-def run_daemon(timer_dir: Path) -> int:
+def run_daemon(timer_dir: Path, startup_check: bool = False) -> int:
+    if startup_check:
+        # Fast exit on OS logon when no pending/recoverable jobs exist
+        store0 = core.load_store(timer_dir)
+        jobs0 = store0.get("jobs") or []
+        needs_work = any(
+            j.get("status") in ("scheduled", "firing", "paused", "paused_unpicked") or j.get("attention_required")
+            for j in jobs0
+        )
+        if not needs_work:
+            return 0
+
     lock_handle = acquire_singleton(timer_dir)
     if lock_handle is None:
         return 0  # Another daemon already owns this timer_dir
 
-    log_line(timer_dir, f"daemon started pid={os.getpid()}")
+    log_line(timer_dir, f"daemon started pid={os.getpid()} startup_check={startup_check}")
+    recover_stale_firing_jobs(timer_dir)
     idle_since: float | None = None
     in_flight: list[threading.Thread] = []
 
     try:
         while True:
             in_flight = [t for t in in_flight if t.is_alive()]
-            to_fire: list[tuple[dict, float]] = []
+            to_fire: list[tuple[dict, float, float]] = []
             has_active = False
+            has_hud_work = False
 
             with core.locked_store(timer_dir) as store:
                 now = time.time()
                 for job in store["jobs"]:
+                    if job.get("attention_required") or job.get("status") in ("paused", "paused_unpicked"):
+                        has_hud_work = True
                     if job.get("status") != "scheduled":
                         continue
 
@@ -301,7 +391,6 @@ def run_daemon(timer_dir: Path) -> int:
                                 job["next_fire_epoch"] = None
                                 job["next_fire_at"] = None
                             else:
-                                # Compute next future cron fire (coalesces missed ticks after sleep)
                                 nxt = core.next_cron_epoch(
                                     job["cron_expression"],
                                     after_epoch=now,
@@ -311,14 +400,14 @@ def run_daemon(timer_dir: Path) -> int:
                                 job["next_fire_epoch"] = nxt
                                 job["next_fire_at"] = core.now_iso(nxt)
                                 has_active = True
-                        to_fire.append((snap, now))
+                        to_fire.append((snap, now, next_fire))
                     else:
                         has_active = True
 
-            for snap, fire_ep in to_fire:
+            for snap, fire_ep, intended_ep in to_fire:
                 t = threading.Thread(
                     target=_deliver_job_worker,
-                    args=(timer_dir, snap, fire_ep),
+                    args=(timer_dir, snap, fire_ep, intended_ep),
                     daemon=False,
                 )
                 t.start()
@@ -326,9 +415,11 @@ def run_daemon(timer_dir: Path) -> int:
 
             if has_active or in_flight:
                 idle_since = None
-                if has_active:
+                if has_active or has_hud_work:
                     core.ensure_hud_running(timer_dir)
             else:
+                if has_hud_work:
+                    core.ensure_hud_running(timer_dir)
                 if idle_since is None:
                     idle_since = time.monotonic()
                 elif time.monotonic() - idle_since >= IDLE_EXIT_SECONDS:
@@ -353,4 +444,4 @@ def run_daemon(timer_dir: Path) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_daemon(core.get_timer_dir()))
+    raise SystemExit(run_daemon(core.get_timer_dir(), startup_check="--startup-check" in sys.argv[1:]))

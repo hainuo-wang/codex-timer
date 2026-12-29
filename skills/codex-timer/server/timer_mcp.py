@@ -27,7 +27,7 @@ sys.stdout = sys.stderr
 import timer_core as core  # noqa: E402
 
 SERVER_NAME = "codex-timer"
-SERVER_VERSION = "1.2.1"
+SERVER_VERSION = "1.3.0"
 SUPPORTED_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INSTRUCTIONS = (
     "codex-timer provides non-blocking one-shot timers and cron wakeups for Codex. "
@@ -64,6 +64,11 @@ def _summarize_job(job: dict, now: float) -> dict:
             out["max_iterations"] = job["max_iterations"]
     if job.get("cancel_reason"):
         out["cancel_reason"] = job["cancel_reason"]
+    if job.get("attention_required"):
+        out["attention_required"] = True
+        out["attention_reason"] = job.get("attention_reason")
+    if job.get("last_late_by_seconds"):
+        out["last_late_by_seconds"] = job["last_late_by_seconds"]
     if job.get("last_error"):
         out["last_error"] = job["last_error"]
     if job.get("deliveries"):
@@ -87,7 +92,7 @@ def tool_schedule(args: dict) -> dict:
     explicit_tid = args.get("thread_id")
     cwd_hint = args.get("cwd")
 
-    thread_id, rollout_path, resolved_via = core.resolve_calling_thread(
+    thread_id, rollout_path, resolved_via, ambiguous = core.resolve_calling_thread_detailed(
         explicit_tid,
         prompt_hint=prompt,
         cwd_hint=cwd_hint,
@@ -199,7 +204,7 @@ def tool_schedule(args: dict) -> dict:
 
     daemon = core.ensure_daemon_running()
     core.ensure_hud_running()
-    return {
+    resp = {
         "ok": True,
         "job": _summarize_job(job, now),
         "thread_resolved_via": resolved_via,
@@ -210,6 +215,13 @@ def tool_schedule(args: dict) -> dict:
             "to wait with zero token usage; this conversation will wake up automatically when it fires."
         ),
     }
+    if ambiguous:
+        resp["ambiguous_active_threads"] = ambiguous
+        resp["warning"] = (
+            "Multiple concurrent mid-turn threads were detected in the same directory; "
+            "verify job.thread_id or pass thread_id explicitly if this bound to the wrong session."
+        )
+    return resp
 
 
 def tool_schedule_list(args: dict) -> dict:
@@ -222,7 +234,7 @@ def tool_schedule_list(args: dict) -> dict:
     for j in jobs:
         if filter_tid and j.get("thread_id") != filter_tid:
             continue
-        if not include_finished and j.get("status") not in ("scheduled", "firing"):
+        if not include_finished and j.get("status") not in ("scheduled", "firing", "paused", "paused_unpicked") and not j.get("attention_required"):
             continue
         result_jobs.append(_summarize_job(j, now))
     result_jobs.sort(key=lambda x: (x["status"] != "scheduled", x.get("next_fire_at") or "9999"))
@@ -236,9 +248,26 @@ def tool_schedule_list(args: dict) -> dict:
 
 def tool_schedule_cancel(args: dict) -> dict:
     job_id = (args.get("job_id") or "").strip() or None
+    action = str(args.get("action") or "cancel").strip().lower()
     all_for_thread = bool(args.get("all_for_thread", False))
     include_daemons = bool(args.get("include_daemons", False))
     explicit_tid = args.get("thread_id")
+
+    if action in ("pause", "resume", "dismiss_alert"):
+        if not job_id:
+            raise ValueError(f"'job_id' is required for action={action!r}")
+        if action == "pause":
+            res = core.pause_job(job_id)
+        elif action == "resume":
+            res = core.resume_job(job_id)
+        else:
+            res = core.dismiss_attention(job_id)
+        if res is None:
+            raise KeyError(f"Job not found or not eligible for {action}: {job_id}")
+        return {"ok": True, "action": action, "job": _summarize_job(res, time.time())}
+
+    if action != "cancel":
+        raise ValueError(f"Unsupported action: {action!r} (expected cancel, pause, resume, dismiss_alert)")
 
     if not job_id and not all_for_thread:
         raise ValueError("Provide either 'job_id' or set 'all_for_thread=true'")
@@ -253,11 +282,12 @@ def tool_schedule_cancel(args: dict) -> dict:
     cancelled: list[str] = []
     with core.locked_store() as store:
         for j in store["jobs"]:
-            if j.get("status") != "scheduled":
+            if j.get("status") not in ("scheduled", "paused", "paused_unpicked"):
                 continue
             if job_id and j["id"] == job_id:
                 j["status"] = "cancelled"
                 j["cancel_reason"] = "Cancelled via schedule_cancel"
+                j["attention_required"] = False
                 j["updated_at_epoch"] = now
                 cancelled.append(j["id"])
             elif all_for_thread and j.get("thread_id") == target_tid:
@@ -265,11 +295,13 @@ def tool_schedule_cancel(args: dict) -> dict:
                     continue
                 j["status"] = "cancelled"
                 j["cancel_reason"] = "Cancelled via schedule_cancel(all_for_thread=true)"
+                j["attention_required"] = False
                 j["updated_at_epoch"] = now
                 cancelled.append(j["id"])
 
     return {
         "ok": True,
+        "action": "cancel",
         "cancelled_ids": cancelled,
         "cancelled_count": len(cancelled),
     }
@@ -302,18 +334,24 @@ def tool_schedule_claim(args: dict) -> dict:
         for j in store.get("jobs") or []:
             if j["id"] == job_id:
                 j["claimed_at"] = core.now_iso(now)
+                j["consecutive_unconfirmed"] = 0
+                j["attention_required"] = False
+                j.pop("attention_reason", None)
                 j["updated_at_epoch"] = now
                 claimed_job = json.loads(json.dumps(j))
                 break
     if claimed_job is None:
         raise KeyError(f"Job not found: {job_id}")
+    last_deliv = (claimed_job.get("deliveries") or [None])[-1] or {}
     return {
         "ok": True,
         "job_id": claimed_job["id"],
         "kind": claimed_job["kind"],
         "status": claimed_job["status"],
         "scheduled_at": claimed_job.get("created_at"),
+        "scheduled_for": last_deliv.get("scheduled_for"),
         "last_fired_at": claimed_job.get("last_fired_at"),
+        "late_by_seconds": last_deliv.get("late_by_seconds", claimed_job.get("last_late_by_seconds", 0)),
         "fire_count": claimed_job.get("fire_count", 0),
         "prompt": claimed_job["prompt"],
     }
@@ -407,13 +445,18 @@ TOOLS = [
     },
     {
         "name": "schedule_cancel",
-        "description": "Cancel an active timer or cron job by job_id, or cancel all active timers for the current thread.",
+        "description": "Cancel, pause, resume, or dismiss an alert on a timer/cron job, or cancel all active timers for the current thread.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "job_id": {
                     "type": "string",
-                    "description": "ID of the scheduled job to cancel (from schedule or schedule_list).",
+                    "description": "ID of the scheduled job (from schedule or schedule_list).",
+                },
+                "action": {
+                    "type": "string",
+                    "enum": ["cancel", "pause", "resume", "dismiss_alert"],
+                    "description": "Action to perform (default: 'cancel').",
                 },
                 "all_for_thread": {
                     "type": "boolean",

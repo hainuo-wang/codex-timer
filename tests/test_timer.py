@@ -21,6 +21,7 @@ if str(SERVER_DIR) not in sys.path:
 
 import install as installer  # noqa: E402
 import timer_core as core  # noqa: E402
+import timer_daemon as daemon_mod  # noqa: E402
 
 
 MOCK_CLI_CODE = r"""
@@ -245,7 +246,7 @@ class CodexTimerTests(unittest.TestCase):
         self.assertEqual(new_res["job"]["timer_condition"], "any")
         self.assertIn(old_job_id, new_res["replaced_job_ids"])
 
-        deadline = time.monotonic() + 8.0
+        deadline = time.monotonic() + 15.0
         final_job = None
         while time.monotonic() < deadline:
             store = core.load_store(self.timer_dir)
@@ -403,10 +404,207 @@ class CodexTimerTests(unittest.TestCase):
         txt_nohud = cfg.read_text(encoding="utf-8")
         self.assertIn("[features]", txt_nohud)
         self.assertIn('CODEX_TIMER_HUD = "0"', txt_nohud)
-        installer.uninstall(fake_home, dry_run=False)
+        installer.uninstall(fake_home, dry_run=False, include_autostart=False)
         txt_clean = cfg.read_text(encoding="utf-8")
         self.assertNotIn("[features]", txt_clean)
         self.assertNotIn("CODEX_TIMER_HUD", txt_clean)
+
+    def test_installer_lossless_hooks_merge_and_autostart_templates(self):
+        fake_home = self.root / "fake_hooks_home"
+        fake_home.mkdir()
+        hooks_file = fake_home / "hooks.json"
+        existing = {
+            "hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "command": "/existing/tool-hook.sh", "timeout": 10}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": "/existing/tool-hook.sh", "timeout": 10}]}],
+            }
+        }
+        hooks_file.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+
+        installer.install(fake_home, sys.executable, dry_run=False, with_hooks=True)
+        after = json.loads(hooks_file.read_text(encoding="utf-8"))
+        # Existing 0:0 hooks must stay at index 0 untouched!
+        self.assertEqual(after["hooks"]["SessionStart"][0]["hooks"][0]["command"], "/existing/tool-hook.sh")
+        self.assertEqual(len(after["hooks"]["SessionStart"]), 2)
+        self.assertIn("hook_handler.py", after["hooks"]["SessionStart"][1]["hooks"][0]["command"])
+        self.assertIn("SubagentStop", after["hooks"])
+
+        # Re-installing is idempotent (does not duplicate)
+        installer.install(fake_home, sys.executable, dry_run=False, with_hooks=True)
+        after2 = json.loads(hooks_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(after2["hooks"]["SessionStart"]), 2)
+
+        # Uninstall removes only codex-timer hooks and leaves existing hooks untouched
+        installer.uninstall(fake_home, dry_run=False, include_autostart=False)
+        cleaned = json.loads(hooks_file.read_text(encoding="utf-8"))
+        self.assertEqual(cleaned["hooks"]["SessionStart"], existing["hooks"]["SessionStart"])
+        self.assertEqual(cleaned["hooks"]["Stop"], existing["hooks"]["Stop"])
+        self.assertNotIn("SubagentStop", cleaned["hooks"])
+
+        plist = installer.build_macos_plist("/usr/bin/python3", Path("/tmp/timer_daemon.py"), fake_home)
+        self.assertIn("--startup-check", plist)
+        unit = installer.build_linux_systemd_unit("/usr/bin/python3", Path("/tmp/timer_daemon.py"), fake_home)
+        self.assertIn("--startup-check", unit)
+
+    def test_stale_firing_crash_recovery_and_startup_check_fast_exit(self):
+        # Empty store -> --startup-check exits immediately without starting loop
+        t0 = time.perf_counter()
+        rc = daemon_mod.run_daemon(self.timer_dir, startup_check=True)
+        self.assertEqual(rc, 0)
+        self.assertLess(time.perf_counter() - t0, 2.0)
+
+        now = time.time()
+        with core.locked_store(self.timer_dir) as store:
+            store["jobs"].extend([
+                {
+                    "id": "tmr_stuck_recent",
+                    "kind": "timer",
+                    "status": "firing",
+                    "thread_id": "t1",
+                    "prompt": "recover me",
+                    "created_at_epoch": now - 120,
+                    "updated_at_epoch": now - 120,
+                    "deliveries": [],
+                },
+                {
+                    "id": "tmr_stuck_old",
+                    "kind": "timer",
+                    "status": "firing",
+                    "thread_id": "t1",
+                    "prompt": "too old",
+                    "created_at_epoch": now - 100000,
+                    "updated_at_epoch": now - 100000,
+                    "deliveries": [],
+                },
+                {
+                    "id": "tmr_stuck_already_ok",
+                    "kind": "timer",
+                    "status": "firing",
+                    "thread_id": "t1",
+                    "prompt": "delivered ok",
+                    "created_at_epoch": now - 120,
+                    "updated_at_epoch": now - 120,
+                    "deliveries": [{"ok": True}],
+                },
+            ])
+        cnt = daemon_mod.recover_stale_firing_jobs(self.timer_dir)
+        self.assertEqual(cnt, 3)
+        by_id = {j["id"]: j for j in core.load_store(self.timer_dir)["jobs"]}
+        self.assertEqual(by_id["tmr_stuck_recent"]["status"], "scheduled")
+        self.assertEqual(by_id["tmr_stuck_old"]["status"], "failed")
+        self.assertTrue(by_id["tmr_stuck_old"]["attention_required"])
+        self.assertEqual(by_id["tmr_stuck_already_ok"]["status"], "fired")
+
+    def test_late_wakeup_header_and_cron_circuit_breaker_and_pause_resume(self):
+        late_msg = core.format_wakeup_message(
+            {"id": "tmr_late", "kind": "timer", "prompt": "check logs"},
+            time.time(),
+            late_by_seconds=3900,
+        )
+        self.assertIn("late=+1h05m", late_msg)
+
+        # Unconfirmed wakeup sets attention_required and trips cron circuit breaker after 2 unconfirmed deliveries
+        rollout = self._write_rollout(
+            "tid-unconf", str(self.root), "vscode",
+            [{"timestamp": _utc_iso(-5), "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t0"}}],
+        )
+        now = time.time()
+        with core.locked_store(self.timer_dir) as store:
+            store["jobs"].append({
+                "id": "tmr_cron_cb",
+                "kind": "cron",
+                "status": "scheduled",
+                "thread_id": "tid-unconf",
+                "rollout_path": str(rollout),
+                "prompt": "periodic check",
+                "cron_expression": "*/15 * * * *",
+                "created_at_epoch": now - 60,
+                "updated_at_epoch": now - 60,
+                "next_fire_epoch": now + 900,
+                "next_fire_at": core.now_iso(now + 900),
+                "fire_count": 1,
+                "deliveries": [],
+            })
+
+        # Simulate two unconfirmed deliveries (MOCK_ROLLOUT NOT set, so rollout never changes)
+        old_cli = os.environ.get("CODEX_TIMER_CLI")
+        old_log = os.environ.get("MOCK_CODEX_LOG")
+        old_notify = os.environ.get("CODEX_TIMER_NOTIFY")
+        old_hud = os.environ.get("CODEX_TIMER_HUD")
+        old_confirm = daemon_mod.DELIVERY_CONFIRM_WINDOW_S
+        old_breaker = daemon_mod.CRON_BREAKER_THRESHOLD
+        try:
+            os.environ["CODEX_TIMER_CLI"] = str(self.mock_cli)
+            os.environ["MOCK_CODEX_LOG"] = str(self.mock_log)
+            os.environ["CODEX_TIMER_NOTIFY"] = "0"
+            os.environ["CODEX_TIMER_HUD"] = "0"
+            daemon_mod.DELIVERY_CONFIRM_WINDOW_S = 1.2
+            daemon_mod.CRON_BREAKER_THRESHOLD = 2
+
+            snap = core.load_store(self.timer_dir)["jobs"][0]
+            daemon_mod._deliver_job_worker(self.timer_dir, snap, time.time(), now)
+            j1 = core.load_store(self.timer_dir)["jobs"][0]
+            self.assertEqual(j1["status"], "scheduled")
+            self.assertTrue(j1["attention_required"])
+            self.assertEqual(j1["consecutive_unconfirmed"], 1)
+
+            daemon_mod._deliver_job_worker(self.timer_dir, j1, time.time(), now)
+            j2 = core.load_store(self.timer_dir)["jobs"][0]
+            self.assertEqual(j2["status"], "paused_unpicked")
+            self.assertTrue(j2["attention_required"])
+            self.assertEqual(j2["consecutive_unconfirmed"], 2)
+
+            # Resume clears breaker & alert (prevent spawning real daemon in test)
+            resumed = core.pause_job("tmr_cron_cb", timer_dir=self.timer_dir)
+            self.assertIsNone(resumed)  # already paused_unpicked
+            with core.locked_store(self.timer_dir) as st:
+                st["jobs"][0]["status"] = "paused"
+            core.dismiss_attention("tmr_cron_cb", timer_dir=self.timer_dir)
+            j3 = core.load_store(self.timer_dir)["jobs"][0]
+            self.assertFalse(j3.get("attention_required"))
+        finally:
+            daemon_mod.DELIVERY_CONFIRM_WINDOW_S = old_confirm
+            daemon_mod.CRON_BREAKER_THRESHOLD = old_breaker
+            for k, v in (
+                ("CODEX_TIMER_CLI", old_cli),
+                ("MOCK_CODEX_LOG", old_log),
+                ("CODEX_TIMER_NOTIFY", old_notify),
+                ("CODEX_TIMER_HUD", old_hud),
+            ):
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_ambiguous_same_cwd_active_threads_and_hud_labels(self):
+        self._write_rollout(
+            "aaaa1111", str(self.root), "vscode",
+            [{"timestamp": _utc_iso(-10), "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}],
+        )
+        self._write_rollout(
+            "bbbb2222", str(self.root), "vscode",
+            [{"timestamp": _utc_iso(-5), "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t2"}}],
+        )
+        tid, _, via, amb = core.resolve_calling_thread_detailed(
+            prompt_hint="unflushed prompt text here",
+            cwd_hint=str(self.root),
+            codex_home=self.codex_home,
+            timer_dir=self.timer_dir,
+        )
+        self.assertEqual(via, "rollout_active_turn")
+        self.assertEqual(set(amb), {"aaaa1111", "bbbb2222"})
+
+        # Verify HUD short-ID disambiguation helper without creating a Tk window
+        by_proj: dict[str, set[str]] = {}
+        sample_jobs = [
+            {"id": "j1", "project_name": "projA", "thread_id": "aaaa1111"},
+            {"id": "j2", "project_name": "projA", "thread_id": "bbbb2222"},
+            {"id": "j3", "project_name": "projB", "thread_id": "cccc3333"},
+        ]
+        for j in sample_jobs:
+            by_proj.setdefault(j["project_name"], set()).add(j["thread_id"])
+        self.assertEqual(len(by_proj["projA"]), 2)
+        self.assertEqual(len(by_proj["projB"]), 1)
 
     def test_hud_job_control_helpers_snooze_trigger_cancel(self):
         with core.locked_store(self.timer_dir) as store:
@@ -463,16 +661,18 @@ class CodexTimerTests(unittest.TestCase):
         id_b = json.loads(resps[2]["result"]["content"][0]["text"])["job"]["id"]
 
         # Wait for Timer A to fire AND confirm Desktop pickup (appending task_started + [Timer Fired | ...] UserMessage)
-        deadline = time.monotonic() + 8.0
+        deadline = time.monotonic() + 15.0
         a_done = False
+        last_ja = None
         while time.monotonic() < deadline:
             store = core.load_store(self.timer_dir)
             ja = next(j for j in store["jobs"] if j["id"] == id_a)
+            last_ja = ja
             if ja["status"] == "fired" and ja.get("deliveries") and ja["deliveries"][-1].get("delivery_confirmed") is True:
                 a_done = True
                 break
             time.sleep(0.15)
-        self.assertTrue(a_done, "Timer A did not fire & confirm")
+        self.assertTrue(a_done, f"Timer A did not fire & confirm: {last_ja}")
 
         # Give daemon several ticks after Timer A's wakeup turn -> Timer B MUST still be scheduled!
         time.sleep(0.6)

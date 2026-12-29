@@ -14,10 +14,11 @@ Long-running autonomous workflows (e.g., monitoring GPU training runs, harvestin
 
 1. **Zero-token waiting & zero-config adoption**: Call `schedule(duration_seconds=1800, prompt="...")` and immediately end the turn. Zero tokens are spent while waiting. `timer_mcp.py` returns MCP `initialize.instructions`, and `install.py` cleanly disables Codex's competing blocking `sleep_tool` (`--keep-sleep-tool` to opt out) — so every new Codex session uses `codex-timer` automatically **without editing `AGENTS.md`**.
 2. **Automatic in-place wakeup with clean chat bubbles**: A detached single-instance background daemon (`pythonw.exe` on Windows, detached session on macOS/Linux) tracks wall-clock time across hours, overnight waits, and MCP restarts, then wakes the exact same Codex thread via `codex queue --thread <id> --resume --message ...`. Short 1-line prompts inline directly; long/multiline prompts send a compact 1-line wakeup bubble (`Call schedule_claim(...)`) so your chat history stays clean.
-3. **Smart early cancellation & missed-wakeup OS alerts**:
-   - One-shot timers default to `timer_condition="any"` — if you send a new manual message on that thread before the timer expires, the stale timer cancels automatically (pass `timer_condition="never"` to fire regardless).
-   - After queuing a wakeup, the daemon monitors the thread's rollout for pickup confirmation; if Codex Desktop hasn't started the turn within 25s (e.g., stopped or unloaded thread), it fires a native OS notification (Windows Toast / macOS / Linux, disable with `CODEX_TIMER_NOTIFY=0`).
-4. **Floating corner countdown HUD (zero extra deps)**: Automatically appears in the bottom-right corner whenever timers are active (default expanded card showing live countdowns, progress bars, `+10m` snooze, `Fire Now`, and `Cancel`, draggable to any screen position, collapsible to a compact pill, and auto-hidden when 0 timers are active). Never steals keyboard focus and silently skips on headless servers (opt out via `python install.py --no-hud` or `CODEX_TIMER_HUD=0`).
+3. **Smart early cancellation, crash recovery & queue-storm protection**:
+   - One-shot timers default to `timer_condition="any"` — manual user messages automatically cancel stale timers, while sibling timer wakeups on the same thread **do not** cancel remaining timers (pass `timer_condition="never"` to fire regardless).
+   - **Sleep & crash resilience**: On startup, the daemon automatically recovers jobs interrupted mid-`firing`, and includes `late=+Xm` / `late_by_seconds` when waking after laptop sleep.
+   - **Cron circuit breaker & alerts**: After queuing a wakeup, the daemon watches the thread rollout for pickup confirmation; if Codex Desktop hasn't started the turn within 25s, it fires an OS notification **and** pins an amber/red alert card in the HUD (`Retry` / `Dismiss`). Crons auto-pause (`paused_unpicked`) after 2 consecutive unpicked ticks so a closed Desktop app can never cause a token-burning backlog storm.
+4. **Floating corner countdown HUD (zero extra deps)**: Automatically appears in the bottom-right corner whenever timers or unconfirmed alerts exist (default expanded card with live countdowns, progress bars, click-to-expand full prompt, `+5m` / `+15m` snooze, `Pause`/`Resume` for crons, `Fire Now`, `Cancel`, multi-session short IDs, draggable position, collapsible pill, auto-hidden when idle). Opt out via `python install.py --no-hud` or `CODEX_TIMER_HUD=0`.
 5. **Full Antigravity-style controls**:
    - One-shot timers (`duration_seconds`, up to 30 days) with `replace_existing` and `timer_condition` (`"any"` / `"never"` / `<sender_id>`).
    - Standard 5-field cron (`cron_expression`, plus `@hourly`, `@daily`, `@weekly`, `@monthly`) with `max_iterations`, `is_daemon`, and optional `exact_timing` (jittered by default).
@@ -44,6 +45,11 @@ python install.py
 ```
 
 Preview changes first with `python install.py --dry-run`, or remove cleanly with `python install.py --uninstall`.
+
+Optional installer flags:
+- `--autostart`: register an OS logon check (Windows Task Scheduler / macOS LaunchAgent / Linux systemd user unit) to resume pending/overdue timers after reboot (exits immediately when 0 jobs are pending).
+- `--with-hooks`: losslessly append `hook_handler.py` into `~/.codex/hooks.json` (preserving all existing hooks) for subagent `<sender_id>` early cancellation (approve once in Codex via `/hooks`).
+- `--no-hud` / `--keep-sleep-tool`: disable the floating HUD or keep Codex's built-in `sleep_tool`.
 
 Then **restart Codex Desktop** (or open a new Codex session) so Codex loads the `codex-timer` MCP server and `$codex-timer` skill.
 
@@ -80,7 +86,7 @@ In any Codex Desktop or CLI session:
 | `schedule` | Schedule a one-shot timer (`duration_seconds`) or 5-field cron (`cron_expression`), returning immediately so the agent ends its turn. |
 | `schedule_claim` | Retrieve the full stored prompt instructions for a fired timer/cron when woken by a compact 1-line wakeup bubble. |
 | `schedule_list` | List active (or recently finished) scheduled jobs and background daemon status. |
-| `schedule_cancel` | Cancel a specific `job_id` or all non-daemon timers on the current thread (`all_for_thread=true`). |
+| `schedule_cancel` | Cancel, pause, resume, or dismiss alerts on a job (`action`), or cancel all non-daemon timers on the current thread (`all_for_thread=true`). |
 | `schedule_status` | Inspect full job metadata, retry logs, and whether Codex Desktop confirmed picking up the woken turn. |
 
 ---

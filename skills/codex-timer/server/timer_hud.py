@@ -1,8 +1,10 @@
 """Lightweight corner floating HUD for codex-timer (Python stdlib tkinter only).
 
-- Default expanded card in screen bottom-right above taskbar (auto-hides at 0 active jobs).
-- Shows live countdown, progress bar, project label, prompt preview, and +10m / Fire Now / Cancel.
-- Click header to drag anywhere (position persisted to ui.json); click collapse to shrink to pill.
+- Default expanded card in screen bottom-right above taskbar (auto-hides when 0 active/alert jobs).
+- Shows live countdowns, progress bars, click-to-expand full prompt, +5m/+15m snooze,
+  Pause/Resume for crons, Fire Now, Cancel, and persistent amber/red alert cards for
+  unconfirmed or failed wakeups (with Retry / Dismiss).
+- Automatically appends short thread IDs when multiple threads share the same project name.
 - Never steals keyboard/mouse focus on Windows (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).
 - Completely decoupled from timer_daemon.py: HUD failures never affect scheduled wakeups.
 """
@@ -37,10 +39,12 @@ except Exception:
 # Modern zinc dark palette
 BG_OUTER = "#18181b"
 BG_CARD = "#202025"
+BG_ALERT = "#292018"
+BG_ALERT_ERR = "#2b1a1c"
+BG_PROMPT = "#16161a"
 BG_BTN = "#27272a"
 BG_BTN_HOVER = "#3f3f46"
 BORDER = "#32323a"
-BORDER_ACCENT = "#3b82f6"
 FG_PRIMARY = "#f4f4f5"
 FG_MUTED = "#a1a1aa"
 ACCENT = "#3b82f6"
@@ -50,6 +54,7 @@ RED = "#f87171"
 BAR_BG = "#2c2c34"
 
 MAX_VISIBLE_JOBS = 4
+MAX_VISIBLE_ALERTS = 2
 IDLE_EXIT_S = float(os.environ.get("CODEX_TIMER_HUD_IDLE_EXIT_S", "600"))
 
 
@@ -57,7 +62,7 @@ def enable_windows_dpi_awareness() -> None:
     if os.name != "nt":
         return
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # Per-Monitor DPI Aware
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
         try:
             ctypes.windll.user32.SetProcessDPIAware()
@@ -99,7 +104,7 @@ def apply_windows_window_styles(root: tk.Tk) -> None:
         style = u32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         style = (style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW
         u32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
-        # Win11 native rounded corners (best-effort; silently ignored on Win10)
+
         dwm = ctypes.windll.dwmapi
         dwm.DwmSetWindowAttribute.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32]
         dwm.DwmSetWindowAttribute.restype = ctypes.c_long
@@ -173,6 +178,27 @@ def save_ui_prefs(timer_dir: Path, prefs: dict) -> None:
         pass
 
 
+def compute_project_labels(jobs: list[dict]) -> dict[str, str]:
+    """Return display label per job_id; appends #short_tid when multiple threads share a project name."""
+    by_proj: dict[str, set[str]] = {}
+    for j in jobs:
+        proj = j.get("project_name") or ""
+        tid = str(j.get("thread_id") or "")
+        if proj:
+            by_proj.setdefault(proj, set()).add(tid)
+    labels: dict[str, str] = {}
+    for j in jobs:
+        proj = j.get("project_name") or ""
+        tid = str(j.get("thread_id") or "")
+        if not proj:
+            labels[j["id"]] = tid[:8] or "codex"
+        elif len(by_proj.get(proj, set())) > 1 and tid:
+            labels[j["id"]] = f"{proj}#{tid[:4]}"
+        else:
+            labels[j["id"]] = proj
+    return labels
+
+
 class CodexTimerHUD:
     def __init__(self, timer_dir: Path):
         self.timer_dir = timer_dir
@@ -184,6 +210,7 @@ class CodexTimerHUD:
         self.visible = False
         self.idle_since: float | None = None
         self.last_structure_sig: tuple | None = None
+        self.expanded_prompts: set[str] = set()
         self.job_widgets: dict[str, dict] = {}
         self._drag_dx = 0
         self._drag_dy = 0
@@ -273,25 +300,20 @@ class CodexTimerHUD:
         self.last_structure_sig = None
         self._refresh()
 
-    def _act_snooze(self, job_id: str) -> None:
-        try:
-            core.snooze_job(job_id, 600, self.timer_dir)
-        except Exception:
-            pass
+    def _toggle_prompt(self, job_id: str) -> None:
+        if job_id in self.expanded_prompts:
+            self.expanded_prompts.remove(job_id)
+        else:
+            self.expanded_prompts.add(job_id)
+        self.last_structure_sig = None
         self._refresh()
 
-    def _act_fire_now(self, job_id: str) -> None:
+    def _run_action(self, fn, *args) -> None:
         try:
-            core.trigger_job_now(job_id, self.timer_dir)
+            fn(*args)
         except Exception:
             pass
-        self._refresh()
-
-    def _act_cancel(self, job_id: str) -> None:
-        try:
-            core.cancel_job_by_id(job_id, "Cancelled from HUD", self.timer_dir)
-        except Exception:
-            pass
+        self.last_structure_sig = None
         self._refresh()
 
     def _clear_outer(self) -> None:
@@ -299,31 +321,42 @@ class CodexTimerHUD:
             child.destroy()
         self.job_widgets.clear()
 
-    def _build_collapsed(self, jobs: list[dict], now: float) -> None:
+    def _build_collapsed(self, active: list[dict], alerts: list[dict], labels: dict[str, str], now: float) -> None:
         self._clear_outer()
         row = tk.Frame(self.outer, bg=BG_OUTER)
         row.pack(fill="x")
         self._bind_drag(row)
 
-        dot = tk.Label(row, text="●", bg=BG_OUTER, fg=GREEN, font=self.font_small)
+        has_alert = bool(alerts)
+        dot = tk.Label(row, text="●", bg=BG_OUTER, fg=AMBER if has_alert else GREEN, font=self.font_small)
         dot.pack(side="left", padx=(0, 6))
         self._bind_drag(dot)
 
-        top = jobs[0]
-        rem = float(top.get("next_fire_epoch", now)) - now
-        clk = tk.Label(row, text=fmt_remaining(rem), bg=BG_OUTER, fg=AMBER if rem < 60 else FG_PRIMARY, font=self.font_mono)
-        clk.pack(side="left", padx=(0, 8))
+        if active:
+            top = active[0]
+            rem = float(top.get("next_fire_epoch", now)) - now
+            clk_txt = "暂停" if top.get("status") != "scheduled" else fmt_remaining(rem)
+            clk_fg = AMBER if (top.get("status") != "scheduled" or rem < 60) else FG_PRIMARY
+            clk = tk.Label(row, text=clk_txt, bg=BG_OUTER, fg=clk_fg, font=self.font_mono)
+            clk.pack(side="left", padx=(0, 8))
+            proj = labels.get(top["id"], "")
+            preview = core._compact_preview(str(top.get("prompt") or ""), max_len=24)
+            txt = tk.Label(row, text=f"{proj} · {preview}", bg=BG_OUTER, fg=FG_MUTED, font=self.font_small)
+            txt.pack(side="left", padx=(0, 8))
+            clk.bind("<Button-1>", lambda _e: self._toggle_collapsed())
+            txt.bind("<Button-1>", lambda _e: self._toggle_collapsed())
+            self.job_widgets["__pill__"] = {"clk": clk, "job_id": top["id"]}
+        else:
+            txt = tk.Label(row, text=f"⚠ {len(alerts)} 条唤醒未接管", bg=BG_OUTER, fg=AMBER, font=self.font_ui_bold)
+            txt.pack(side="left", padx=(0, 8))
+            txt.bind("<Button-1>", lambda _e: self._toggle_collapsed())
 
-        proj = top.get("project_name") or str(top.get("thread_id") or "")[:8]
-        preview = core._compact_preview(str(top.get("prompt") or ""), max_len=24)
-        txt = tk.Label(row, text=f"{proj} · {preview}", bg=BG_OUTER, fg=FG_MUTED, font=self.font_small)
-        txt.pack(side="left", padx=(0, 8))
-
+        badge_text = f"⚠{len(alerts)} / {len(active)} ▴" if has_alert and active else f"{len(active) + len(alerts)} ▴"
         badge = tk.Label(
             row,
-            text=f"{len(jobs)} ▴",
+            text=badge_text,
             bg=BG_BTN,
-            fg=FG_PRIMARY,
+            fg=AMBER if has_alert else FG_PRIMARY,
             font=self.font_mono_sm,
             padx=6,
             pady=1,
@@ -331,12 +364,58 @@ class CodexTimerHUD:
         )
         badge.pack(side="right")
         badge.bind("<Button-1>", lambda _e: self._toggle_collapsed())
-        clk.bind("<Button-1>", lambda _e: self._toggle_collapsed())
-        txt.bind("<Button-1>", lambda _e: self._toggle_collapsed())
 
-        self.job_widgets["__pill__"] = {"clk": clk}
+    def _build_alert_card(self, job: dict, label: str) -> None:
+        jid = job["id"]
+        is_failed = job.get("status") == "failed"
+        is_breaker = job.get("status") == "paused_unpicked"
+        border_col = RED if is_failed else AMBER
+        bg_col = BG_ALERT_ERR if is_failed else BG_ALERT
 
-    def _build_expanded(self, jobs: list[dict], now: float) -> None:
+        outer = tk.Frame(self.outer, bg=border_col)
+        outer.pack(fill="x", pady=(0, 5))
+        card = tk.Frame(outer, bg=bg_col, padx=8, pady=6)
+        card.pack(fill="x", padx=1, pady=1)
+
+        r1 = tk.Frame(card, bg=bg_col)
+        r1.pack(fill="x")
+        tag = "⚠ 投递失败" if is_failed else ("⚠ Cron 已熔断暂停" if is_breaker else "⚠ 桌面端未接管")
+        tk.Label(r1, text=f"{tag} · {label}", bg=bg_col, fg=border_col, font=self.font_ui_bold, anchor="w").pack(side="left")
+
+        preview = core._compact_preview(str(job.get("prompt") or ""), max_len=36)
+        p_lbl = tk.Label(card, text=preview, bg=bg_col, fg=FG_PRIMARY, font=self.font_small, anchor="w", cursor="hand2")
+        p_lbl.pack(fill="x", pady=(2, 2))
+        p_lbl.bind("<Button-1>", lambda _e, i=jid: self._toggle_prompt(i))
+
+        if jid in self.expanded_prompts:
+            full = tk.Label(
+                card,
+                text=str(job.get("prompt") or ""),
+                bg=BG_PROMPT,
+                fg=FG_PRIMARY,
+                font=self.font_small,
+                justify="left",
+                anchor="w",
+                wraplength=320,
+                padx=6,
+                pady=4,
+            )
+            full.pack(fill="x", pady=(2, 4))
+
+        r2 = tk.Frame(card, bg=bg_col)
+        r2.pack(fill="x", pady=(2, 0))
+        reason = core._compact_preview(str(job.get("attention_reason") or "请打开对应会话"), max_len=32)
+        tk.Label(r2, text=reason, bg=bg_col, fg=FG_MUTED, font=self.font_small).pack(side="left")
+
+        btns = tk.Frame(r2, bg=bg_col)
+        btns.pack(side="right")
+        if is_breaker:
+            self._make_btn(btns, "恢复", GREEN, lambda i=jid: self._run_action(core.resume_job, i, self.timer_dir)).pack(side="left", padx=(0, 4))
+        else:
+            self._make_btn(btns, "重试", FG_PRIMARY, lambda i=jid: self._run_action(core.retry_job_delivery, i, self.timer_dir)).pack(side="left", padx=(0, 4))
+        self._make_btn(btns, "忽略", FG_MUTED, lambda i=jid: self._run_action(core.dismiss_attention, i, self.timer_dir)).pack(side="left")
+
+    def _build_expanded(self, active: list[dict], alerts: list[dict], labels: dict[str, str], now: float) -> None:
         self._clear_outer()
 
         # Header (drag handle)
@@ -344,11 +423,17 @@ class CodexTimerHUD:
         hdr.pack(fill="x", pady=(0, 6))
         self._bind_drag(hdr)
 
-        dot = tk.Label(hdr, text="●", bg=BG_OUTER, fg=GREEN, font=self.font_small)
+        dot_col = AMBER if alerts else GREEN
+        dot = tk.Label(hdr, text="●", bg=BG_OUTER, fg=dot_col, font=self.font_small)
         dot.pack(side="left", padx=(0, 5))
         self._bind_drag(dot)
 
-        title = tk.Label(hdr, text=f"codex-timer · {len(jobs)} 个活跃", bg=BG_OUTER, fg=FG_PRIMARY, font=self.font_ui_bold)
+        parts = []
+        if active:
+            parts.append(f"{len(active)} 个活跃")
+        if alerts:
+            parts.append(f"{len(alerts)} 条待处理")
+        title = tk.Label(hdr, text=f"codex-timer · {' / '.join(parts)}", bg=BG_OUTER, fg=FG_PRIMARY, font=self.font_ui_bold)
         title.pack(side="left")
         self._bind_drag(title)
 
@@ -358,83 +443,125 @@ class CodexTimerHUD:
         collapse_btn.bind("<Leave>", lambda _e: collapse_btn.configure(fg=FG_MUTED))
         collapse_btn.bind("<Button-1>", lambda _e: self._toggle_collapsed())
 
-        sep = tk.Frame(self.outer, bg=BORDER, height=1)
-        sep.pack(fill="x", pady=(0, 6))
+        tk.Frame(self.outer, bg=BORDER, height=1).pack(fill="x", pady=(0, 6))
 
-        for job in jobs[:MAX_VISIBLE_JOBS]:
+        # 1. Persistent unconfirmed / failed / circuit-broken alert cards first
+        for alert_job in alerts[:MAX_VISIBLE_ALERTS]:
+            self._build_alert_card(alert_job, labels.get(alert_job["id"], ""))
+
+        # 2. Active & manually paused jobs
+        for job in active[:MAX_VISIBLE_JOBS]:
             jid = job["id"]
-            card_border = tk.Frame(self.outer, bg=BORDER)
+            is_paused = job.get("status") == "paused"
+            card_border = tk.Frame(self.outer, bg=AMBER if is_paused else BORDER)
             card_border.pack(fill="x", pady=(0, 5))
             card = tk.Frame(card_border, bg=BG_CARD, padx=8, pady=6)
             card.pack(fill="x", padx=1, pady=1)
 
-            # Row 1: label + countdown
+            # Row 1: clickable project + preview (toggles full prompt) + countdown
             r1 = tk.Frame(card, bg=BG_CARD)
             r1.pack(fill="x")
-            proj = job.get("project_name") or str(job.get("thread_id") or "")[:8]
-            preview = core._compact_preview(str(job.get("prompt") or ""), max_len=28)
-            name_lbl = tk.Label(r1, text=f"{proj} · {preview}", bg=BG_CARD, fg=FG_PRIMARY, font=self.font_ui, anchor="w", width=32)
-            name_lbl.pack(side="left", fill="x", expand=True)
-
-            rem = float(job.get("next_fire_epoch", now)) - now
-            clk_lbl = tk.Label(
+            label = labels.get(jid, "")
+            preview = core._compact_preview(str(job.get("prompt") or ""), max_len=26)
+            name_lbl = tk.Label(
                 r1,
-                text=fmt_remaining(rem),
+                text=f"{label} · {preview}",
                 bg=BG_CARD,
-                fg=AMBER if rem < 60 else ACCENT,
-                font=self.font_mono,
+                fg=FG_PRIMARY,
+                font=self.font_ui,
+                anchor="w",
+                width=33,
+                cursor="hand2",
             )
+            name_lbl.pack(side="left", fill="x", expand=True)
+            name_lbl.bind("<Button-1>", lambda _e, i=jid: self._toggle_prompt(i))
+
+            rem = float(job.get("next_fire_epoch") or now) - now
+            clk_txt = "已暂停" if is_paused else fmt_remaining(rem)
+            clk_fg = AMBER if (is_paused or rem < 60) else ACCENT
+            clk_lbl = tk.Label(r1, text=clk_txt, bg=BG_CARD, fg=clk_fg, font=self.font_mono)
             clk_lbl.pack(side="right", padx=(8, 0))
+
+            # Optional inline expanded full prompt
+            if jid in self.expanded_prompts:
+                full_lbl = tk.Label(
+                    card,
+                    text=str(job.get("prompt") or ""),
+                    bg=BG_PROMPT,
+                    fg=FG_PRIMARY,
+                    font=self.font_small,
+                    justify="left",
+                    anchor="w",
+                    wraplength=320,
+                    padx=6,
+                    pady=4,
+                )
+                full_lbl.pack(fill="x", pady=(4, 2))
 
             # Row 2: crisp 4px progress bar
             bar = tk.Canvas(card, height=4, bg=BAR_BG, highlightthickness=0, bd=0)
             bar.pack(fill="x", pady=(5, 5))
-            fill_rect = bar.create_rectangle(0, 0, 0, 4, fill=GREEN if job.get("kind") == "cron" else ACCENT, width=0)
+            bar_col = AMBER if is_paused else (GREEN if job.get("kind") == "cron" else ACCENT)
+            fill_rect = bar.create_rectangle(0, 0, 0, 4, fill=bar_col, width=0)
 
             # Row 3: meta + action buttons
             r3 = tk.Frame(card, bg=BG_CARD)
             r3.pack(fill="x")
 
-            fire_ep = float(job.get("next_fire_epoch", now))
+            fire_ep = float(job.get("next_fire_epoch") or now)
             hhmm = datetime.fromtimestamp(fire_ep).astimezone().strftime("%H:%M")
-            if job.get("kind") == "cron":
+            if is_paused:
+                meta_txt = "手动暂停中"
+            elif job.get("kind") == "cron":
                 cnt = int(job.get("fire_count", 0))
                 max_it = job.get("max_iterations")
-                tag = f"cron #{cnt + 1}" + (f"/{max_it}" if max_it else "")
+                meta_txt = f"下次 {hhmm} · cron #{cnt + 1}" + (f"/{max_it}" if max_it else "")
             else:
                 tag = "插话取消" if job.get("timer_condition", "any") == "any" else "固定触发"
+                meta_txt = f"预计 {hhmm} · {tag}"
 
-            meta_lbl = tk.Label(r3, text=f"预计 {hhmm} · {tag}", bg=BG_CARD, fg=FG_MUTED, font=self.font_small)
+            meta_lbl = tk.Label(r3, text=meta_txt, bg=BG_CARD, fg=FG_MUTED, font=self.font_small)
             meta_lbl.pack(side="left")
 
             btns = tk.Frame(r3, bg=BG_CARD)
             btns.pack(side="right")
-            if job.get("kind") == "timer":
-                self._make_btn(btns, "+10m", FG_PRIMARY, lambda i=jid: self._act_snooze(i)).pack(side="left", padx=(0, 4))
-            self._make_btn(btns, "立即", FG_PRIMARY, lambda i=jid: self._act_fire_now(i)).pack(side="left", padx=(0, 4))
-            self._make_btn(btns, "取消", RED, lambda i=jid: self._act_cancel(i)).pack(side="left")
+            if is_paused:
+                self._make_btn(btns, "恢复", GREEN, lambda i=jid: self._run_action(core.resume_job, i, self.timer_dir)).pack(side="left", padx=(0, 4))
+                self._make_btn(btns, "取消", RED, lambda i=jid: self._run_action(core.cancel_job_by_id, i, "Cancelled from HUD", self.timer_dir)).pack(side="left")
+            elif job.get("kind") == "timer":
+                self._make_btn(btns, "+5m", FG_PRIMARY, lambda i=jid: self._run_action(core.snooze_job, i, 300, self.timer_dir)).pack(side="left", padx=(0, 3))
+                self._make_btn(btns, "+15m", FG_PRIMARY, lambda i=jid: self._run_action(core.snooze_job, i, 900, self.timer_dir)).pack(side="left", padx=(0, 3))
+                self._make_btn(btns, "立即", FG_PRIMARY, lambda i=jid: self._run_action(core.trigger_job_now, i, self.timer_dir)).pack(side="left", padx=(0, 3))
+                self._make_btn(btns, "取消", RED, lambda i=jid: self._run_action(core.cancel_job_by_id, i, "Cancelled from HUD", self.timer_dir)).pack(side="left")
+            else:
+                self._make_btn(btns, "暂停", AMBER, lambda i=jid: self._run_action(core.pause_job, i, "Paused from HUD", self.timer_dir)).pack(side="left", padx=(0, 3))
+                self._make_btn(btns, "立即", FG_PRIMARY, lambda i=jid: self._run_action(core.trigger_job_now, i, self.timer_dir)).pack(side="left", padx=(0, 3))
+                self._make_btn(btns, "取消", RED, lambda i=jid: self._run_action(core.cancel_job_by_id, i, "Cancelled from HUD", self.timer_dir)).pack(side="left")
 
-            self.job_widgets[jid] = {"clk": clk_lbl, "bar": bar, "rect": fill_rect, "meta": meta_lbl}
+            self.job_widgets[jid] = {"clk": clk_lbl, "bar": bar, "rect": fill_rect}
 
-        if len(jobs) > MAX_VISIBLE_JOBS:
-            more = tk.Label(
+        if len(active) > MAX_VISIBLE_JOBS:
+            tk.Label(
                 self.outer,
-                text=f"还有 {len(jobs) - MAX_VISIBLE_JOBS} 个定时任务未展开",
+                text=f"还有 {len(active) - MAX_VISIBLE_JOBS} 个定时任务未展开",
                 bg=BG_OUTER,
                 fg=FG_MUTED,
                 font=self.font_small,
-            )
-            more.pack(anchor="w")
+            ).pack(anchor="w")
 
-    def _update_ticks(self, jobs: list[dict], now: float) -> None:
+    def _update_ticks(self, active: list[dict], now: float) -> None:
         if self.collapsed:
             pill = self.job_widgets.get("__pill__")
-            if pill and jobs:
-                rem = float(jobs[0].get("next_fire_epoch", now)) - now
-                pill["clk"].configure(text=fmt_remaining(rem), fg=AMBER if rem < 60 else FG_PRIMARY)
+            if pill and active:
+                top = active[0]
+                if top.get("status") == "scheduled":
+                    rem = float(top.get("next_fire_epoch", now)) - now
+                    pill["clk"].configure(text=fmt_remaining(rem), fg=AMBER if rem < 60 else FG_PRIMARY)
             return
 
-        for job in jobs[:MAX_VISIBLE_JOBS]:
+        for job in active[:MAX_VISIBLE_JOBS]:
+            if job.get("status") != "scheduled":
+                continue
             w = self.job_widgets.get(job["id"])
             if not w:
                 continue
@@ -442,7 +569,7 @@ class CodexTimerHUD:
             rem = fire_ep - now
             w["clk"].configure(text=fmt_remaining(rem), fg=AMBER if rem < 60 else ACCENT)
             bar: tk.Canvas = w["bar"]
-            bw = max(bar.winfo_width(), 240)
+            bw = max(bar.winfo_width(), 260)
             if job.get("kind") == "timer":
                 dur = max(1.0, float(job.get("duration_seconds") or 1.0))
                 frac = min(1.0, max(0.02, 1.0 - (rem / dur)))
@@ -455,14 +582,21 @@ class CodexTimerHUD:
     def _refresh(self) -> None:
         now = time.time()
         store = core.load_store(self.timer_dir)
-        active = [j for j in (store.get("jobs") or []) if j.get("status") == "scheduled"]
-        active.sort(key=lambda j: float(j.get("next_fire_epoch") or 0))
+        all_jobs = store.get("jobs") or []
 
-        if not active:
+        alerts = [j for j in all_jobs if j.get("attention_required")]
+        alerts.sort(key=lambda j: float(j.get("updated_at_epoch") or 0), reverse=True)
+        alert_ids = {j["id"] for j in alerts}
+
+        active = [j for j in all_jobs if j.get("status") in ("scheduled", "paused") and j["id"] not in alert_ids]
+        active.sort(key=lambda j: (j.get("status") != "scheduled", float(j.get("next_fire_epoch") or 0)))
+
+        if not active and not alerts:
             if self.visible:
                 self.root.withdraw()
                 self.visible = False
                 self.last_structure_sig = None
+                self.expanded_prompts.clear()
             if self.idle_since is None:
                 self.idle_since = time.monotonic()
             elif time.monotonic() - self.idle_since >= IDLE_EXIT_S:
@@ -472,19 +606,20 @@ class CodexTimerHUD:
             return
 
         self.idle_since = None
+        labels = compute_project_labels(alerts[:MAX_VISIBLE_ALERTS] + active[:MAX_VISIBLE_JOBS])
         sig = (
             self.collapsed,
-            tuple(
-                (j["id"], j.get("next_fire_at"), j.get("fire_count"), j.get("prompt", "")[:40])
-                for j in active[:MAX_VISIBLE_JOBS]
-            ),
+            tuple(sorted(self.expanded_prompts)),
+            tuple((j["id"], j.get("status"), j.get("attention_reason")) for j in alerts[:MAX_VISIBLE_ALERTS]),
+            tuple((j["id"], j.get("status"), j.get("next_fire_at"), j.get("fire_count"), j.get("prompt", "")[:40]) for j in active[:MAX_VISIBLE_JOBS]),
             len(active),
+            len(alerts),
         )
         if sig != self.last_structure_sig:
             if self.collapsed:
-                self._build_collapsed(active, now)
+                self._build_collapsed(active, alerts, labels, now)
             else:
-                self._build_expanded(active, now)
+                self._build_expanded(active, alerts, labels, now)
             self.last_structure_sig = sig
             self._place_window()
             if not self.visible:

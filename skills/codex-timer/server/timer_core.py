@@ -141,9 +141,10 @@ def load_store(timer_dir: Path | None = None) -> dict:
 def save_store(store: dict, timer_dir: Path | None = None) -> None:
     tdir = timer_dir or get_timer_dir()
     jobs = store.get("jobs") or []
-    # Prune oldest finished jobs beyond MAX_FINISHED_HISTORY while keeping all active jobs.
-    active = [j for j in jobs if j.get("status") in ("scheduled", "firing")]
-    finished = [j for j in jobs if j.get("status") not in ("scheduled", "firing")]
+    # Keep all active, paused, and attention-requiring jobs; prune oldest finished jobs beyond cap.
+    keep_statuses = ("scheduled", "firing", "paused", "paused_unpicked")
+    active = [j for j in jobs if j.get("status") in keep_statuses or j.get("attention_required")]
+    finished = [j for j in jobs if j.get("status") not in keep_statuses and not j.get("attention_required")]
     finished.sort(key=lambda j: j.get("updated_at_epoch", j.get("created_at_epoch", 0)), reverse=True)
     store["jobs"] = active + finished[:MAX_FINISHED_HISTORY]
     payload = (json.dumps(store, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
@@ -471,35 +472,34 @@ def find_rollout_for_thread(thread_id: str, codex_home: Path | None = None) -> P
     return matches[0] if matches else None
 
 
-def resolve_calling_thread(
+def resolve_calling_thread_detailed(
     explicit_thread_id: str | None = None,
     *,
     prompt_hint: str = "",
     cwd_hint: str | None = None,
     codex_home: Path | None = None,
     timer_dir: Path | None = None,
-) -> tuple[str | None, Path | None, str]:
-    """Resolve the active Codex thread ID via a 4-tier waterfall."""
+) -> tuple[str | None, Path | None, str, list[str]]:
+    """Resolve active Codex thread ID via 4-tier waterfall; also returns any ambiguous same-cwd active threads."""
     home = codex_home or get_codex_home()
     tdir = timer_dir or get_timer_dir()
 
     # Tier 1: Explicit parameter
     if explicit_thread_id and explicit_thread_id.strip():
         tid = explicit_thread_id.strip()
-        return tid, find_rollout_for_thread(tid, home), "explicit"
+        return tid, find_rollout_for_thread(tid, home), "explicit", []
 
     # Tier 2: Environment variable (if injected by host)
     for var in ("CODEX_THREAD_ID", "CODEX_SESSION_ID"):
         val = os.environ.get(var, "").strip()
         if val:
-            return val, find_rollout_for_thread(val, home), f"env:{var}"
+            return val, find_rollout_for_thread(val, home), f"env:{var}", []
 
     # Tier 3: Rollout file live inspection (zero-hook, concurrency-safe)
     sessions_dir = home / "sessions"
     norm_cwd = _norm_path(cwd_hint or os.getcwd())
     prompt_needle = ""
     if prompt_hint:
-        # Match JSON-escaped first 40 chars of prompt inside flushed function_call
         escaped = json.dumps(prompt_hint[:40], ensure_ascii=False)[1:-1]
         if len(escaped) >= 8:
             prompt_needle = escaped
@@ -513,7 +513,7 @@ def resolve_calling_thread(
                 mt = p.stat().st_mtime
             except OSError:
                 continue
-            if now - mt <= 86400:  # last 24h
+            if now - mt <= 86400:
                 all_files.append((mt, p))
         all_files.sort(key=lambda item: item[0], reverse=True)
         for mt, p in all_files[:25]:
@@ -539,9 +539,9 @@ def resolve_calling_thread(
         if prompt_hits:
             prompt_hits.sort(key=lambda c: (c["in_turn"], c["mtime"]), reverse=True)
             best = prompt_hits[0]
-            return best["thread_id"], best["path"], "rollout_prompt_match"
+            return best["thread_id"], best["path"], "rollout_prompt_match", []
 
-        # 3b: Currently mid-turn thread (prefer matching cwd, then desktop, then newest)
+        # 3b: Currently mid-turn thread (flag ambiguity if >=2 concurrent active turns in same cwd)
         active_hits = [c for c in candidates if c["in_turn"]]
         if active_hits:
             active_hits.sort(
@@ -549,7 +549,9 @@ def resolve_calling_thread(
                 reverse=True,
             )
             best = active_hits[0]
-            return best["thread_id"], best["path"], "rollout_active_turn"
+            same_cwd_active = [c["thread_id"] for c in active_hits if c["cwd_match"] == best["cwd_match"]]
+            ambiguous = same_cwd_active if len(same_cwd_active) >= 2 else []
+            return best["thread_id"], best["path"], "rollout_active_turn", ambiguous
 
     # Tier 3c: Optional hook state file
     hook_state = tdir / "active_sessions.json"
@@ -565,20 +567,38 @@ def resolve_calling_thread(
                     reverse=True,
                 )
                 tid = str(fresh[0]["session_id"])
-                return tid, find_rollout_for_thread(tid, home), "hook_state"
+                return tid, find_rollout_for_thread(tid, home), "hook_state", []
         except Exception:
             pass
 
-    # Tier 3d: Fallback to newest non-subagent rollout (prefer matching cwd & desktop)
+    # Tier 3d: Fallback to newest non-subagent rollout
     if candidates:
         candidates.sort(
             key=lambda c: (c["cwd_match"], c["is_desktop"], c["mtime"]),
             reverse=True,
         )
         best = candidates[0]
-        return best["thread_id"], best["path"], "rollout_recent"
+        return best["thread_id"], best["path"], "rollout_recent", []
 
-    return None, None, "unresolved"
+    return None, None, "unresolved", []
+
+
+def resolve_calling_thread(
+    explicit_thread_id: str | None = None,
+    *,
+    prompt_hint: str = "",
+    cwd_hint: str | None = None,
+    codex_home: Path | None = None,
+    timer_dir: Path | None = None,
+) -> tuple[str | None, Path | None, str]:
+    tid, path, via, _ = resolve_calling_thread_detailed(
+        explicit_thread_id,
+        prompt_hint=prompt_hint,
+        cwd_hint=cwd_hint,
+        codex_home=codex_home,
+        timer_dir=timer_dir,
+    )
+    return tid, path, via
 
 
 # ---------------------------------------------------------------------------
@@ -652,21 +672,34 @@ def _compact_preview(prompt: str, max_len: int = 56) -> str:
     return first[: max_len - 3].rstrip() + "..."
 
 
-def format_wakeup_message(job: dict, fire_epoch: float) -> str:
+def _fmt_late_suffix(late_seconds: int) -> str:
+    if late_seconds < 30:
+        return ""
+    if late_seconds >= 3600:
+        h = late_seconds // 3600
+        m = (late_seconds % 3600) // 60
+        return f" | late=+{h}h{m:02d}m"
+    m = late_seconds // 60
+    s = late_seconds % 60
+    return f" | late=+{m}m{s:02d}s" if m else f" | late=+{s}s"
+
+
+def format_wakeup_message(job: dict, fire_epoch: float, late_by_seconds: int = 0) -> str:
     fired_hhmmss = datetime.fromtimestamp(fire_epoch).astimezone().strftime("%H:%M:%S")
     kind = job.get("kind", "timer")
     prompt = str(job.get("prompt") or "")
     force_inline = bool(job.get("inline_prompt", False))
     limit = _inline_limit()
     use_inline = force_inline or ("\n" not in prompt and len(prompt) <= limit)
+    late_tag = _fmt_late_suffix(int(late_by_seconds))
 
     if kind == "cron":
         cnt = int(job.get("fire_count", 0))
         max_it = job.get("max_iterations")
         iter_s = f"{cnt}/{max_it}" if max_it else f"#{cnt}"
-        prefix = f"[Cron Fired | id={job['id']} | {iter_s} | {fired_hhmmss}]"
+        prefix = f"[Cron Fired | id={job['id']} | {iter_s} | {fired_hhmmss}{late_tag}]"
     else:
-        prefix = f"[Timer Fired | id={job['id']} | {fired_hhmmss}]"
+        prefix = f"[Timer Fired | id={job['id']} | {fired_hhmmss}{late_tag}]"
 
     if use_inline:
         return f"{prefix} {prompt}"
@@ -915,14 +948,102 @@ def trigger_job_now(job_id: str, timer_dir: Path | None = None) -> dict | None:
 
 
 def cancel_job_by_id(job_id: str, reason: str = "Cancelled", timer_dir: Path | None = None) -> dict | None:
-    """Cancel a scheduled job atomically."""
+    """Cancel a scheduled or paused job atomically."""
+    now = time.time()
+    updated = None
+    with locked_store(timer_dir) as store:
+        for j in store["jobs"]:
+            if j["id"] == job_id and j.get("status") in ("scheduled", "paused", "paused_unpicked"):
+                j["status"] = "cancelled"
+                j["cancel_reason"] = reason
+                j["attention_required"] = False
+                j["updated_at_epoch"] = now
+                updated = json.loads(json.dumps(j))
+                break
+    return updated
+
+
+def pause_job(job_id: str, reason: str = "Paused by user", timer_dir: Path | None = None) -> dict | None:
+    """Pause a scheduled cron job."""
     now = time.time()
     updated = None
     with locked_store(timer_dir) as store:
         for j in store["jobs"]:
             if j["id"] == job_id and j.get("status") == "scheduled":
-                j["status"] = "cancelled"
-                j["cancel_reason"] = reason
+                j["status"] = "paused"
+                j["pause_reason"] = reason
+                j["updated_at_epoch"] = now
+                updated = json.loads(json.dumps(j))
+                break
+    return updated
+
+
+def resume_job(job_id: str, timer_dir: Path | None = None) -> dict | None:
+    """Resume a paused or circuit-broken cron/timer job cleanly."""
+    now = time.time()
+    updated = None
+    with locked_store(timer_dir) as store:
+        for j in store["jobs"]:
+            if j["id"] == job_id and j.get("status") in ("paused", "paused_unpicked", "failed"):
+                j["status"] = "scheduled"
+                j["consecutive_unconfirmed"] = 0
+                j["attention_required"] = False
+                j.pop("attention_reason", None)
+                j.pop("pause_reason", None)
+                if j.get("kind") == "cron":
+                    nxt = next_cron_epoch(
+                        j["cron_expression"],
+                        after_epoch=now,
+                        exact_timing=bool(j.get("exact_timing", False)),
+                        jitter_seed=j["id"],
+                    )
+                    j["next_fire_epoch"] = nxt
+                    j["next_fire_at"] = now_iso(nxt)
+                else:
+                    nxt = max(now, float(j.get("next_fire_epoch") or now))
+                    j["next_fire_epoch"] = nxt
+                    j["next_fire_at"] = now_iso(nxt)
+                j["updated_at_epoch"] = now
+                updated = json.loads(json.dumps(j))
+                break
+    if updated is not None:
+        ensure_daemon_running(timer_dir)
+    return updated
+
+
+def retry_job_delivery(job_id: str, timer_dir: Path | None = None) -> dict | None:
+    """Re-arm a failed, unconfirmed, or paused_unpicked job to fire immediately."""
+    now = time.time()
+    updated = None
+    with locked_store(timer_dir) as store:
+        for j in store["jobs"]:
+            if j["id"] == job_id and (
+                j.get("attention_required")
+                or j.get("status") in ("failed", "fired", "paused_unpicked")
+            ):
+                j["status"] = "scheduled"
+                j["consecutive_unconfirmed"] = 0
+                j["attention_required"] = False
+                j.pop("attention_reason", None)
+                j["next_fire_epoch"] = now - 0.1
+                j["next_fire_at"] = now_iso(now)
+                j["updated_at_epoch"] = now
+                updated = json.loads(json.dumps(j))
+                break
+    if updated is not None:
+        ensure_daemon_running(timer_dir)
+    return updated
+
+
+def dismiss_attention(job_id: str, timer_dir: Path | None = None) -> dict | None:
+    """Clear the persistent attention alert flag on a job."""
+    now = time.time()
+    updated = None
+    with locked_store(timer_dir) as store:
+        for j in store["jobs"]:
+            if j["id"] == job_id and j.get("attention_required"):
+                j["attention_required"] = False
+                j.pop("attention_reason", None)
                 j["updated_at_epoch"] = now
                 updated = json.loads(json.dumps(j))
                 break

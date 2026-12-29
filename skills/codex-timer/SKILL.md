@@ -23,5 +23,6 @@ Use the `codex-timer` MCP tools (`schedule`, `schedule_claim`, `schedule_list`, 
    - Long/multiline prompts deliver a compact 1-line wakeup bubble (`[Timer Fired | id=...] ... — Call schedule_claim("...")`) to keep the chat history clean; when woken by one, immediately call `schedule_claim(job_id=...)` to read the full instructions and proceed.
    - If Codex Desktop does not pick up a queued wakeup within 25s (e.g. thread stopped or unloaded), the daemon sends a native OS notification alert.
 3. **Manage active schedules**:
-   - Inspect pending or recently fired timers: `schedule_list(include_finished=false)` or `schedule_status(job_id=...)`.
-   - Cancel before rescheduling or when a task completes: `schedule_cancel(job_id=...)` or `schedule_cancel(all_for_thread=true)` (or simply pass `replace_existing=true`).
+   - Inspect pending, paused, or alert jobs: `schedule_list(include_finished=false)` or `schedule_status(job_id=...)`.
+   - Cancel, pause, resume, or dismiss an alert: `schedule_cancel(job_id=..., action="cancel"|"pause"|"resume"|"dismiss_alert")` or `schedule_cancel(all_for_thread=true)`.
+   - If `schedule` returns `ambiguous_active_threads`, confirm `job.thread_id` matches your session or re-schedule with explicit `thread_id`.
