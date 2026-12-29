@@ -47,7 +47,7 @@ python install.py
 Preview changes first with `python install.py --dry-run`, or remove cleanly with `python install.py --uninstall`.
 
 Optional installer flags:
-- `--autostart`: register an OS logon check (Windows Task Scheduler / macOS LaunchAgent / Linux systemd user unit) to resume pending/overdue timers after reboot (exits immediately when 0 jobs are pending).
+- `--autostart`: register a user-level OS logon check (Windows `HKCU\...\Run` requiring no admin rights / macOS LaunchAgent / Linux systemd user unit) to resume pending/overdue timers after reboot (exits immediately when 0 jobs are pending).
 - `--with-hooks`: losslessly append `hook_handler.py` into `~/.codex/hooks.json` (preserving all existing hooks) for subagent `<sender_id>` early cancellation (approve once in Codex via `/hooks`).
 - `--no-hud` / `--keep-sleep-tool`: disable the floating HUD or keep Codex's built-in `sleep_tool`.
 

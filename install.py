@@ -25,7 +25,8 @@ REPO_ROOT = Path(__file__).resolve().parent
 SRC_SKILL = REPO_ROOT / "skills" / "codex-timer"
 SECTION_HEADER = "[mcp_servers.codex-timer]"
 SLEEP_MARKER = "sleep_tool = false # managed by codex-timer"
-WIN_TASK_NAME = "Codex-Timer-Autostart"
+WIN_RUN_VALUE = "CodexTimerAutostart"
+WIN_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 MAC_PLIST_LABEL = "com.codex-timer.daemon"
 HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "SubagentStop", "Stop")
 HOOK_SIGNATURE = "codex-timer/server/hook_handler.py"
@@ -289,22 +290,18 @@ def build_linux_systemd_unit(python_exe: str, daemon_script: Path, codex_home: P
 
 def setup_autostart(python_exe: str, daemon_script: Path, codex_home: Path, dry_run: bool = False) -> dict:
     if os.name == "nt":
+        import winreg
         pyw = Path(python_exe).with_name("pythonw.exe")
         exe = str(pyw) if pyw.is_file() else python_exe
+        cmd_val = f'"{exe}" -B "{daemon_script}" --startup-check'
         if dry_run:
-            return {"ok": True, "platform": "windows", "task": WIN_TASK_NAME, "exe": exe}
-        ps = shutil.which("powershell.exe") or shutil.which("powershell")
-        if not ps:
-            return {"ok": False, "platform": "windows", "error": "powershell not found"}
-        args_str = f'-B "{daemon_script}" --startup-check'
-        cmd = (
-            f"$act = New-ScheduledTaskAction -Execute '{exe}' -Argument '{args_str}'; "
-            f"$trg = New-ScheduledTaskTrigger -AtLogOn; "
-            f"$cfg = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable; "
-            f"Register-ScheduledTask -TaskName '{WIN_TASK_NAME}' -Action $act -Trigger $trg -Settings $cfg -Description 'Resume pending codex-timer schedules on logon' -Force | Out-Null"
-        )
-        p = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=30)
-        return {"ok": p.returncode == 0, "platform": "windows", "task": WIN_TASK_NAME, "error": p.stderr.strip() or None}
+            return {"ok": True, "platform": "windows", "registry": f"HKCU\\{WIN_RUN_KEY}", "value": WIN_RUN_VALUE, "command": cmd_val}
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WIN_RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.SetValueEx(key, WIN_RUN_VALUE, 0, winreg.REG_SZ, cmd_val)
+            return {"ok": True, "platform": "windows", "registry": f"HKCU\\{WIN_RUN_KEY}", "value": WIN_RUN_VALUE}
+        except OSError as exc:
+            return {"ok": False, "platform": "windows", "error": str(exc)}
 
     if sys.platform == "darwin":
         plist_path = Path.home() / "Library" / "LaunchAgents" / f"{MAC_PLIST_LABEL}.plist"
@@ -324,14 +321,17 @@ def setup_autostart(python_exe: str, daemon_script: Path, codex_home: Path, dry_
 
 def remove_autostart(dry_run: bool = False) -> dict:
     if os.name == "nt":
+        import winreg
         if dry_run:
-            return {"removed": True, "platform": "windows", "task": WIN_TASK_NAME}
-        ps = shutil.which("powershell.exe") or shutil.which("powershell")
-        if not ps:
-            return {"removed": False, "platform": "windows"}
-        cmd = f"Unregister-ScheduledTask -TaskName '{WIN_TASK_NAME}' -Confirm:$false -ErrorAction SilentlyContinue"
-        subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, timeout=20)
-        return {"removed": True, "platform": "windows", "task": WIN_TASK_NAME}
+            return {"removed": True, "platform": "windows", "value": WIN_RUN_VALUE}
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WIN_RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, WIN_RUN_VALUE)
+            return {"removed": True, "platform": "windows", "value": WIN_RUN_VALUE}
+        except FileNotFoundError:
+            return {"removed": False, "platform": "windows", "value": WIN_RUN_VALUE}
+        except OSError:
+            return {"removed": False, "platform": "windows", "value": WIN_RUN_VALUE}
 
     if sys.platform == "darwin":
         plist_path = Path.home() / "Library" / "LaunchAgents" / f"{MAC_PLIST_LABEL}.plist"
