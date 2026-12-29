@@ -79,7 +79,7 @@ def enable_windows_dpi_awareness() -> None:
 
 
 def get_work_area() -> tuple[int, int, int, int]:
-    """Return usable screen work area (left, top, right, bottom) excluding taskbar."""
+    """Return usable primary screen work area (left, top, right, bottom) excluding taskbar."""
     if os.name == "nt":
         class RECT(ctypes.Structure):
             _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
@@ -88,6 +88,19 @@ def get_work_area() -> tuple[int, int, int, int]:
         if ctypes.windll.user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rc), 0):
             return rc.left, rc.top, rc.right, rc.bottom
     return 0, 0, 0, 0
+
+
+def get_virtual_bounds() -> tuple[int, int, int, int]:
+    """Return full multi-monitor virtual desktop bounding box (left, top, right, bottom)."""
+    if os.name == "nt":
+        u32 = ctypes.windll.user32
+        vx = u32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+        vy = u32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
+        vw = u32.GetSystemMetrics(78)  # SM_CXVIRTUALSCREEN
+        vh = u32.GetSystemMetrics(79)  # SM_CYVIRTUALSCREEN
+        if vw > 0 and vh > 0:
+            return vx, vy, vx + vw, vy + vh
+    return get_work_area()
 
 
 def apply_windows_window_styles(root: tk.Tk) -> None:
@@ -354,9 +367,12 @@ class CodexTimerHUD:
             bottom = self.root.winfo_screenheight() - 48
 
         if self.custom_pos is not None:
+            vleft, vtop, vright, vbottom = get_virtual_bounds()
+            if vright <= vleft or vbottom <= vtop:
+                vleft, vtop, vright, vbottom = left, top, right, bottom
             x, y = self.custom_pos
-            x = max(left + 4, min(x, right - w - 4))
-            y = max(top + 4, min(y, bottom - h - 4))
+            x = max(vleft + 4, min(x, vright - w - 4))
+            y = max(vtop + 4, min(y, vbottom - h - 4))
         else:
             x = right - w - 16
             y = bottom - h - 14

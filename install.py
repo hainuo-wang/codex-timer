@@ -251,10 +251,12 @@ def remove_hooks_data(data: dict) -> tuple[dict, bool]:
 # Cross-platform OS autostart helpers
 # ---------------------------------------------------------------------------
 
-def build_macos_plist(python_exe: str, daemon_script: Path, codex_home: Path) -> str:
+def build_macos_plist(python_exe: str, daemon_script: Path, codex_home: Path, path_env: str | None = None) -> str:
     py_x = xml_escape(str(python_exe))
     sc_x = xml_escape(str(daemon_script))
     home_x = xml_escape(str(codex_home))
+    cur_path = path_env if path_env is not None else os.environ.get("PATH", "")
+    path_entry = f"    <key>PATH</key><string>{xml_escape(cur_path)}</string>\n" if cur_path else ""
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
@@ -271,6 +273,7 @@ def build_macos_plist(python_exe: str, daemon_script: Path, codex_home: Path) ->
         "  <key>EnvironmentVariables</key>\n"
         "  <dict>\n"
         f"    <key>CODEX_HOME</key><string>{home_x}</string>\n"
+        f"{path_entry}"
         "  </dict>\n"
         "  <key>RunAtLoad</key><true/>\n"
         "</dict>\n"
@@ -278,7 +281,10 @@ def build_macos_plist(python_exe: str, daemon_script: Path, codex_home: Path) ->
     )
 
 
-def build_linux_systemd_unit(python_exe: str, daemon_script: Path, codex_home: Path) -> str:
+def build_linux_systemd_unit(python_exe: str, daemon_script: Path, codex_home: Path, path_env: str | None = None) -> str:
+    cur_path = path_env if path_env is not None else os.environ.get("PATH", "")
+    path_esc = cur_path.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    path_line = f'Environment="PATH={path_esc}"\n' if path_esc else ""
     return (
         "[Unit]\n"
         "Description=codex-timer startup check for pending timers\n"
@@ -286,6 +292,7 @@ def build_linux_systemd_unit(python_exe: str, daemon_script: Path, codex_home: P
         "[Service]\n"
         "Type=oneshot\n"
         f'Environment="CODEX_HOME={codex_home}"\n'
+        f"{path_line}"
         f'ExecStart="{python_exe}" -B "{daemon_script}" --startup-check\n\n'
         "[Install]\n"
         "WantedBy=default.target\n"

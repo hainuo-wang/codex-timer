@@ -60,7 +60,7 @@ def main() -> int:
 
     if ev_name in ("UserPromptSubmit", "SubagentStop", "Stop"):
         try:
-            prompt_txt = str(payload.get("prompt") or payload.get("user_prompt") or "")
+            prompt_txt = str(payload.get("prompt") or payload.get("user_prompt") or payload.get("message") or "")
             record = {
                 "ts": now,
                 "hook_event_name": ev_name,

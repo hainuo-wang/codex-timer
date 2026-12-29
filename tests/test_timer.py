@@ -1097,6 +1097,123 @@ class CodexTimerTests(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
+    def test_store_concurrency_corrupt_backup_glob_safety_and_huge_inline_ceiling(self):
+        # 1. Corrupt jobs.json gets backed up instead of silently wiped
+        jobs_path = self.timer_dir / "jobs.json"
+        self.timer_dir.mkdir(parents=True, exist_ok=True)
+        jobs_path.write_text("{corrupt json", encoding="utf-8")
+        with core.locked_store(self.timer_dir) as st:
+            st["jobs"].append({"id": "tmr_after_corrupt", "status": "scheduled", "updated_at_epoch": None})
+        backups = list(self.timer_dir.glob("jobs.json.corrupt.*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(encoding="utf-8"), "{corrupt json")
+
+        # 2. Concurrent multi-thread writers + readers on Windows never lose writes or throw PermissionError
+        import threading
+        errors: list[Exception] = []
+        stop_readers = threading.Event()
+
+        def _reader():
+            while not stop_readers.is_set():
+                try:
+                    _ = core.load_store(self.timer_dir)
+                except Exception as exc:
+                    errors.append(exc)
+
+        def _writer(wid: int):
+            for k in range(5):
+                try:
+                    with core.locked_store(self.timer_dir) as st:
+                        st["jobs"].append({
+                            "id": f"tmr_w{wid}_{k}",
+                            "status": "fired",
+                            "updated_at_epoch": time.time(),
+                        })
+                except Exception as exc:
+                    errors.append(exc)
+
+        readers = [threading.Thread(target=_reader) for _ in range(3)]
+        writers = [threading.Thread(target=_writer, args=(i,)) for i in range(6)]
+        for t in readers + writers:
+            t.start()
+        for t in writers:
+            t.join()
+        stop_readers.set()
+        for t in readers:
+            t.join()
+        self.assertEqual(errors, [], f"Concurrent store errors: {errors}")
+        ids = {j["id"] for j in core.load_store(self.timer_dir)["jobs"]}
+        for w in range(6):
+            for k in range(5):
+                self.assertIn(f"tmr_w{w}_{k}", ids)
+
+        # 3. find_rollout_for_thread handles glob metacharacters safely
+        self._write_rollout("tid-[weird]1", str(self.root), "vscode", [])
+        self.assertIsNotNone(core.find_rollout_for_thread("tid-[weird]1", self.codex_home))
+        self.assertIsNone(core.find_rollout_for_thread("[a-z]*", self.codex_home))
+
+        # 4. Oversized prompt (>16KB on Windows / >64KB POSIX) with inline_prompt=True falls back to schedule_claim
+        huge_len = 20000 if os.name == "nt" else 70000
+        msg = core.format_wakeup_message(
+            {"id": "tmr_huge_in", "kind": "timer", "prompt": "Z" * huge_len, "inline_prompt": True},
+            time.time(),
+        )
+        self.assertIn('schedule_claim(job_id="tmr_huge_in")', msg)
+        self.assertLess(len(msg), 1000)
+
+        # 5. Daemon idle-exit -> immediate re-schedule spawns clean replacement without losing job
+        rollout = self._write_rollout(
+            "tid-idle-race", str(self.root), "vscode",
+            [{"timestamp": _utc_iso(-5), "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t0"}}],
+        )
+        # First job fires quickly and daemon exits after 0.5s idle
+        self._mcp_exchange(
+            [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+                {
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "schedule", "arguments": {"duration_seconds": 1, "prompt": "Wave 1", "thread_id": "tid-idle-race"}},
+                },
+            ],
+            extra_env={"CODEX_TIMER_IDLE_EXIT_S": "0.5", "MOCK_ROLLOUT": str(rollout)},
+        )
+        # Wait until wave 1 finishes AND daemon is right at / past idle exit
+        d1 = time.monotonic() + 12.0
+        while time.monotonic() < d1:
+            if not core.get_daemon_status(self.timer_dir)["running"]:
+                jobs = core.load_store(self.timer_dir)["jobs"]
+                if any(j.get("prompt") == "Wave 1" and j.get("status") == "fired" for j in jobs):
+                    break
+            time.sleep(0.1)
+        # Immediately schedule Wave 2 right after exit -> must wake up and fire cleanly
+        self._mcp_exchange(
+            [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+                {
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "schedule", "arguments": {"duration_seconds": 1, "prompt": "Wave 2", "thread_id": "tid-idle-race"}},
+                },
+            ],
+            extra_env={"CODEX_TIMER_IDLE_EXIT_S": "0.5", "MOCK_ROLLOUT": str(rollout)},
+        )
+        d2 = time.monotonic() + 12.0
+        wave2_fired = False
+        while time.monotonic() < d2:
+            jobs = core.load_store(self.timer_dir)["jobs"]
+            if any(j.get("prompt") == "Wave 2" and j.get("status") == "fired" for j in jobs):
+                wave2_fired = True
+                break
+            time.sleep(0.15)
+        self.assertTrue(wave2_fired, "Wave 2 timer was lost across daemon idle-exit boundary")
+
+        d3 = time.monotonic() + 6.0
+        while time.monotonic() < d3 and core.get_daemon_status(self.timer_dir)["running"]:
+            time.sleep(0.15)
+        # Also verify the malformed entry from step 1 was safely isolated as 'failed' without starving Wave 1/2!
+        bad = next(j for j in core.load_store(self.timer_dir)["jobs"] if j["id"] == "tmr_after_corrupt")
+        self.assertEqual(bad["status"], "failed")
+        time.sleep(0.15)  # brief settle so detached daemon releases daemon.lock before tempdir cleanup
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -64,7 +65,22 @@ def write_atomic_bytes(path: Path, data: bytes) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_name, path)
+        last_err: OSError | None = None
+        for attempt in range(10):
+            try:
+                os.replace(tmp_name, path)
+                return
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.01 * (attempt + 1))
+            except OSError as exc:
+                if os.name == "nt" and getattr(exc, "winerror", None) in (5, 32):
+                    last_err = exc
+                    time.sleep(0.01 * (attempt + 1))
+                else:
+                    raise
+        assert last_err is not None
+        raise last_err
     except BaseException:
         try:
             os.unlink(tmp_name)
@@ -73,14 +89,32 @@ def write_atomic_bytes(path: Path, data: bytes) -> None:
         raise
 
 
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_thread_lock(lock_path: Path) -> threading.Lock:
+    key = str(lock_path.resolve())
+    with _THREAD_LOCKS_GUARD:
+        lk = _THREAD_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _THREAD_LOCKS[key] = lk
+        return lk
+
+
 @contextmanager
 def file_lock(lock_path: Path, timeout: float = 10.0):
-    """Cross-process advisory/mandatory file lock."""
+    """Cross-thread and cross-process file lock."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    f = open(lock_path, "a+b")
-    acquired = False
+    tlock = _get_thread_lock(lock_path)
     deadline = time.monotonic() + timeout
+    if not tlock.acquire(timeout=max(0.01, timeout)):
+        raise TimeoutError(f"Timed out waiting for thread lock {lock_path}")
+    f = None
+    acquired = False
     try:
+        f = open(lock_path, "a+b")
         if os.name == "nt":
             f.seek(0, os.SEEK_END)
             if f.tell() == 0:
@@ -108,7 +142,7 @@ def file_lock(lock_path: Path, timeout: float = 10.0):
                     time.sleep(0.02)
         yield
     finally:
-        if acquired:
+        if acquired and f is not None:
             try:
                 if os.name == "nt":
                     f.seek(0)
@@ -117,25 +151,59 @@ def file_lock(lock_path: Path, timeout: float = 10.0):
                     fcntl.flock(f.fileno(), fcntl.LOCK_UN)
             except OSError:
                 pass
-        f.close()
+        if f is not None:
+            f.close()
+        tlock.release()
 
 
 def _default_store() -> dict:
     return {"version": 1, "jobs": []}
 
 
-def load_store(timer_dir: Path | None = None) -> dict:
+def _load_store_unlocked(tdir: Path, *, strict: bool = False) -> dict:
+    path = tdir / "jobs.json"
+    if not path.is_file():
+        return _default_store()
+    raw: str | None = None
+    last_os_err: OSError | None = None
+    for attempt in range(5):
+        try:
+            raw = path.read_text(encoding="utf-8")
+            break
+        except OSError as exc:
+            last_os_err = exc
+            time.sleep(0.015 * (attempt + 1))
+    if raw is None:
+        if strict and last_os_err is not None:
+            raise last_os_err
+        return _default_store()
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict) and isinstance(data.get("jobs"), list):
+            return data
+    except Exception:
+        if strict:
+            # Preserve corrupt store as a backup rather than silently losing scheduled jobs
+            try:
+                backup = tdir / f"jobs.json.corrupt.{int(time.time())}"
+                shutil.copy2(path, backup)
+            except OSError:
+                pass
+    return _default_store()
+
+
+def load_store(timer_dir: Path | None = None, *, strict: bool = False) -> dict:
     tdir = timer_dir or get_timer_dir()
     path = tdir / "jobs.json"
     if not path.is_file():
         return _default_store()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("jobs"), list):
-            return data
-    except Exception:
-        pass
-    return _default_store()
+        with file_lock(tdir / "jobs.lock", timeout=5.0):
+            return _load_store_unlocked(tdir, strict=strict)
+    except TimeoutError:
+        if strict:
+            raise
+        return _load_store_unlocked(tdir, strict=False)
 
 
 def save_store(store: dict, timer_dir: Path | None = None) -> None:
@@ -145,7 +213,10 @@ def save_store(store: dict, timer_dir: Path | None = None) -> None:
     keep_statuses = ("scheduled", "firing", "paused", "paused_unpicked")
     active = [j for j in jobs if j.get("status") in keep_statuses or j.get("attention_required")]
     finished = [j for j in jobs if j.get("status") not in keep_statuses and not j.get("attention_required")]
-    finished.sort(key=lambda j: j.get("updated_at_epoch", j.get("created_at_epoch", 0)), reverse=True)
+    finished.sort(
+        key=lambda j: float(j.get("updated_at_epoch") or j.get("created_at_epoch") or 0),
+        reverse=True,
+    )
     store["jobs"] = active + finished[:MAX_FINISHED_HISTORY]
     payload = (json.dumps(store, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     write_atomic_bytes(tdir / "jobs.json", payload)
@@ -157,7 +228,7 @@ def locked_store(timer_dir: Path | None = None):
     tdir.mkdir(parents=True, exist_ok=True)
     jobs_path = tdir / "jobs.json"
     with file_lock(tdir / "jobs.lock"):
-        store = load_store(tdir)
+        store = _load_store_unlocked(tdir, strict=True)
         before = json.dumps(store, ensure_ascii=False, sort_keys=True)
         yield store
         after = json.dumps(store, ensure_ascii=False, sort_keys=True)
@@ -500,17 +571,24 @@ def _inspect_rollout_tail_once(rollout_path: Path, tail_bytes: int) -> dict:
     return info
 
 
+def _safe_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def find_rollout_for_thread(thread_id: str, codex_home: Path | None = None) -> Path | None:
     home = codex_home or get_codex_home()
     sessions_dir = home / "sessions"
-    if not sessions_dir.is_dir():
+    if not sessions_dir.is_dir() or not thread_id:
         return None
-    matches = sorted(
-        sessions_dir.rglob(f"*{thread_id}*.jsonl"),
-        key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
-        reverse=True,
-    )
-    return matches[0] if matches else None
+    matches: list[tuple[float, Path]] = []
+    for p in sessions_dir.rglob("*.jsonl"):
+        if thread_id in p.name:
+            matches.append((_safe_mtime(p), p))
+    matches.sort(key=lambda item: item[0], reverse=True)
+    return matches[0][1] if matches else None
 
 
 def resolve_calling_thread_detailed(
@@ -607,7 +685,7 @@ def resolve_calling_thread_detailed(
             fresh = [e for e in entries if now - float(e.get("ts", 0)) <= 1800 and e.get("session_id")]
             if fresh:
                 fresh.sort(
-                    key=lambda e: (_norm_path(e.get("cwd")) == norm_cwd, float(e.get("ts", 0))),
+                    key=lambda e: (_norm_path(e.get("cwd")) == norm_cwd, float(e.get("ts") or 0)),
                     reverse=True,
                 )
                 tid = str(fresh[0]["session_id"])
@@ -684,6 +762,22 @@ def resolve_codex_argv() -> list[str]:
     found = shutil.which("codex")
     if found:
         return [found]
+    # Non-interactive environments (macOS LaunchAgent / Linux systemd) often have minimal PATH.
+    home_dir = Path.home()
+    posix_candidates = [
+        Path("/opt/homebrew/bin/codex"),
+        Path("/usr/local/bin/codex"),
+        home_dir / ".local" / "bin" / "codex",
+        home_dir / ".npm-global" / "bin" / "codex",
+        home_dir / ".volta" / "bin" / "codex",
+    ]
+    nvm_dir = home_dir / ".nvm" / "versions" / "node"
+    if nvm_dir.is_dir():
+        for ver_dir in sorted(nvm_dir.iterdir(), reverse=True):
+            posix_candidates.append(ver_dir / "bin" / "codex")
+    for cand in posix_candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return [str(cand)]
     raise FileNotFoundError("Could not locate 'codex' executable in PATH")
 
 
@@ -753,6 +847,10 @@ def format_wakeup_message(job: dict, fire_epoch: float, late_by_seconds: int = 0
     else:
         use_inline = len(collapsed) <= limit
         inline_text = collapsed
+
+    max_safe_inline = 16000 if os.name == "nt" else 64000
+    if use_inline and len(inline_text) > max_safe_inline:
+        use_inline = False
 
     late_tag = _fmt_late_suffix(int(late_by_seconds))
 
@@ -944,7 +1042,7 @@ def ensure_daemon_running(timer_dir: Path | None = None, wait_s: float = 3.0) ->
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
         "env": env,
-        "cwd": str(tdir),
+        "cwd": str(Path.home()),
         "close_fds": True,
     }
     if os.name == "nt":
@@ -1183,7 +1281,7 @@ def ensure_hud_running(timer_dir: Path | None = None) -> dict:
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
         "env": env,
-        "cwd": str(tdir),
+        "cwd": str(Path.home()),
         "close_fds": True,
     }
     if os.name == "nt":

@@ -27,7 +27,7 @@ sys.stdout = sys.stderr
 import timer_core as core  # noqa: E402
 
 SERVER_NAME = "codex-timer"
-SERVER_VERSION = "1.3.6"
+SERVER_VERSION = "1.3.7"
 SUPPORTED_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INSTRUCTIONS = (
     "codex-timer provides non-blocking one-shot timers and cron wakeups for Codex. "
@@ -156,6 +156,8 @@ def tool_schedule(args: dict) -> dict:
         is_daemon = bool(args.get("is_daemon", False))
         inline_prompt = bool(args.get("inline_prompt", False))
         max_it = args.get("max_iterations")
+        if isinstance(max_it, str) and not max_it.strip():
+            max_it = None
         if max_it is not None:
             if isinstance(max_it, bool) or int(max_it) < 1:
                 raise ValueError("'max_iterations' must be a positive integer")
