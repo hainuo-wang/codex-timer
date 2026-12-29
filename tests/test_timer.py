@@ -920,6 +920,55 @@ class CodexTimerTests(unittest.TestCase):
         while time.monotonic() < exit_deadline and core.get_daemon_status(self.timer_dir)["running"]:
             time.sleep(0.2)
 
+    def test_codex_internal_user_wrappers_never_cancel_sibling_timers(self):
+        # Real Codex Desktop rollouts emit system wrappers as role=user (e.g. <external_codex_apps_open_page>,
+        # <codex_internal_context>, # AGENTS.md instructions) between task_started and the real UserMessage.
+        now = time.time()
+        rollout = self._write_rollout(
+            "tid-wrap",
+            str(self.root),
+            "vscode",
+            [
+                {"timestamp": _utc_iso(-30), "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t0"}},
+                {"timestamp": _utc_iso(-29), "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t0"}},
+                {"timestamp": _utc_iso(-4), "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+                {"timestamp": _utc_iso(-3), "type": "response_item", "payload": {"role": "user", "content": [{"type": "text", "text": '<external_codex_apps_open_page>{"page_id":null}</external_codex_apps_open_page>'}]}},
+                {"timestamp": _utc_iso(-3), "type": "response_item", "payload": {"role": "user", "content": [{"type": "text", "text": "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>"}]}},
+                {"timestamp": _utc_iso(-2), "type": "response_item", "payload": {"role": "user", "content": [{"type": "text", "text": '<codex_internal_context source="goal">\nContinue working'}]}},
+            ],
+        )
+        info = core.inspect_rollout_tail(rollout)
+        self.assertEqual(info["last_user_text"], "")
+
+        # While waiting for real UserMessage inside the grace window, sibling timer MUST stay armed
+        sib = {
+            "id": "tmr_wrap_b",
+            "kind": "timer",
+            "status": "scheduled",
+            "thread_id": "tid-wrap",
+            "timer_condition": "any",
+            "created_at_epoch": now - 15,
+            "rollout_path": str(rollout),
+            "baseline_last_task_started_ts": _utc_iso(-30),
+            "baseline_turn_id": "t0",
+        }
+        self.assertIsNone(daemon_mod.check_early_cancel(self.timer_dir, sib))
+        self.assertIn("_cancel_probe_since", sib)
+
+        # Now sibling timer's real UserMessage arrives (even 2.5s after task_started) -> absorbs baseline cleanly!
+        with open(rollout, "a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "timestamp": _utc_iso(-1),
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {"type": "UserMessage", "content": [{"type": "text", "text": "[Timer Fired | id=tmr_wrap_a | 23:05:00] Check A"}]},
+                },
+            }) + "\n")
+        self.assertIsNone(daemon_mod.check_early_cancel(self.timer_dir, sib))
+        self.assertEqual(sib["baseline_turn_id"], "t1")
+        self.assertNotIn("_cancel_probe_since", sib)
+
 
 if __name__ == "__main__":
     unittest.main()

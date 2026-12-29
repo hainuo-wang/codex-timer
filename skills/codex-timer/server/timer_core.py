@@ -354,6 +354,22 @@ def is_timer_wakeup_text(text: str | None) -> bool:
     ))
 
 
+def _is_codex_internal_user_wrapper(text: str | None) -> bool:
+    """Return True for Codex-injected system/context wrappers logged as role=user."""
+    if not text:
+        return True
+    s = text.lstrip()
+    return s.startswith((
+        "<environment_context>",
+        "<codex_internal_context",
+        "<external_codex_apps_",
+        "<permissions instructions>",
+        "<collaboration_mode>",
+        "<turn_aborted>",
+        "# AGENTS.md instructions for ",
+    ))
+
+
 def inspect_rollout_tail(rollout_path: Path, tail_bytes: int = 262144) -> dict:
     """Inspect a Codex rollout JSONL file: session_meta + active turn & latest user input.
 
@@ -443,7 +459,7 @@ def _inspect_rollout_tail_once(rollout_path: Path, tail_bytes: int) -> dict:
                     if isinstance(c, dict) and c.get("text")
                 ]
                 txt = "".join(parts).strip()
-                if txt and not txt.startswith("<environment_context>"):
+                if txt and not _is_codex_internal_user_wrapper(txt):
                     info["last_user_text"] = txt
                     info["last_user_ts"] = ts
                 continue
@@ -462,7 +478,7 @@ def _inspect_rollout_tail_once(rollout_path: Path, tail_bytes: int) -> dict:
                 last_ev = "task_complete"
             elif ev_t == "user_message" and pl.get("message"):
                 txt = str(pl["message"]).strip()
-                if txt and not txt.startswith("<environment_context>"):
+                if txt and not _is_codex_internal_user_wrapper(txt):
                     info["last_user_text"] = txt
                     info["last_user_ts"] = ts
             elif ev_t == "item_completed":
@@ -474,7 +490,7 @@ def _inspect_rollout_tail_once(rollout_path: Path, tail_bytes: int) -> dict:
                         if isinstance(c, dict) and c.get("text")
                     ]
                     txt = "".join(parts).strip()
-                    if txt and not txt.startswith("<environment_context>"):
+                    if txt and not _is_codex_internal_user_wrapper(txt):
                         info["last_user_text"] = txt
                         info["last_user_ts"] = ts
         info["in_turn"] = (last_ev == "task_started")

@@ -71,14 +71,15 @@ def main() -> int:
                 "cwd": cwd,
             }
             events_path = tdir / "events.jsonl"
-            if events_path.is_file() and events_path.stat().st_size > 512 * 1024:
-                tail = events_path.read_bytes()[-128 * 1024 :]
-                nl = tail.find(b"\n")
-                if nl != -1:
-                    tail = tail[nl + 1 :]
-                core.write_atomic_bytes(events_path, tail)
-            with open(events_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(record, ensure_ascii=True) + "\n")
+            with core.file_lock(tdir / "events.lock", timeout=2.0):
+                if events_path.is_file() and events_path.stat().st_size > 512 * 1024:
+                    tail = events_path.read_bytes()[-128 * 1024 :]
+                    nl = tail.find(b"\n")
+                    if nl != -1:
+                        tail = tail[nl + 1 :]
+                    core.write_atomic_bytes(events_path, tail)
+                with open(events_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(record, ensure_ascii=True) + "\n")
         except Exception:
             pass
 

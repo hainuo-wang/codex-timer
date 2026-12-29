@@ -55,7 +55,15 @@ BAR_BG = "#2c2c34"
 
 MAX_VISIBLE_JOBS = 4
 MAX_VISIBLE_ALERTS = 2
+MAX_EXPANDED_PROMPT_CHARS = 600
 IDLE_EXIT_S = float(os.environ.get("CODEX_TIMER_HUD_IDLE_EXIT_S", "600"))
+
+
+def format_expanded_prompt(prompt: str, max_chars: int = MAX_EXPANDED_PROMPT_CHARS) -> str:
+    txt = str(prompt or "").strip()
+    if len(txt) <= max_chars:
+        return txt
+    return txt[:max_chars].rstrip() + f"...\n(共 {len(txt)} 字，完整内容见任务记录)"
 
 
 def enable_windows_dpi_awareness() -> None:
@@ -412,7 +420,7 @@ class CodexTimerHUD:
 
         if active:
             top = active[0]
-            rem = float(top.get("next_fire_epoch", now)) - now
+            rem = float(top.get("next_fire_epoch") or now) - now
             clk_txt = "暂停" if top.get("status") != "scheduled" else fmt_remaining(rem)
             clk_fg = AMBER if (top.get("status") != "scheduled" or rem < 60) else FG_PRIMARY
             clk = tk.Label(row, text=clk_txt, bg=BG_OUTER, fg=clk_fg, font=self.font_mono)
@@ -468,7 +476,7 @@ class CodexTimerHUD:
         if jid in self.expanded_prompts:
             full = tk.Label(
                 card,
-                text=str(job.get("prompt") or ""),
+                text=format_expanded_prompt(str(job.get("prompt") or "")),
                 bg=BG_PROMPT,
                 fg=FG_PRIMARY,
                 font=self.font_small,
@@ -566,7 +574,7 @@ class CodexTimerHUD:
             if jid in self.expanded_prompts:
                 full_lbl = tk.Label(
                     card,
-                    text=str(job.get("prompt") or ""),
+                    text=format_expanded_prompt(str(job.get("prompt") or "")),
                     bg=BG_PROMPT,
                     fg=FG_PRIMARY,
                     font=self.font_small,
@@ -635,7 +643,7 @@ class CodexTimerHUD:
             if pill and active:
                 top = active[0]
                 if top.get("status") == "scheduled":
-                    rem = float(top.get("next_fire_epoch", now)) - now
+                    rem = float(top.get("next_fire_epoch") or now) - now
                     pill["clk"].configure(text=fmt_remaining(rem), fg=AMBER if rem < 60 else FG_PRIMARY)
             return
 
@@ -645,7 +653,7 @@ class CodexTimerHUD:
             w = self.job_widgets.get(job["id"])
             if not w:
                 continue
-            fire_ep = float(job.get("next_fire_epoch", now))
+            fire_ep = float(job.get("next_fire_epoch") or now)
             rem = fire_ep - now
             w["clk"].configure(text=fmt_remaining(rem), fg=AMBER if rem < 60 else ACCENT)
             bar: tk.Canvas = w["bar"]

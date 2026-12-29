@@ -30,7 +30,7 @@ else:
 IDLE_EXIT_SECONDS = float(os.environ.get("CODEX_TIMER_IDLE_EXIT_S", "600"))
 TICK_SECONDS = float(os.environ.get("CODEX_TIMER_TICK_S", "0.5"))
 DELIVERY_CONFIRM_WINDOW_S = float(os.environ.get("CODEX_TIMER_CONFIRM_S", "25"))
-CANCEL_GRACE_S = float(os.environ.get("CODEX_TIMER_CANCEL_GRACE_S", "2.0"))
+CANCEL_GRACE_S = float(os.environ.get("CODEX_TIMER_CANCEL_GRACE_S", "8.0"))
 CRON_BREAKER_THRESHOLD = int(os.environ.get("CODEX_TIMER_CRON_BREAKER", "2"))
 STALE_FIRING_RECOVERY_S = 30.0
 
